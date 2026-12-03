@@ -108,10 +108,135 @@ class FakeSpreadsheet {
   setSpreadsheetTimeZone(tz) { this.tz = tz; }
 }
 
+// 가짜 드라이브 — drive.file처럼 이 앱이 만든 파일만 보임. 서버가 쓰는 질의 모양만 알아듣고, 모르는 모양은 오류로(서버 질의가 바뀌면 시험이 알려 줌)
+const FOLDER_MIME = "application/vnd.google-apps.folder";
+function makeDrive(clock) {
+  const d = { files: new Map(), seq: 0, calls: [], quota: { limit: String(15 * 2 ** 30), usage: String(2 ** 30), usageInDrive: "0", usageInDriveTrash: "0" },
+    failNext: {}, afterCreate: null };
+  // 진짜 드라이브 v3처럼 — fields를 안 주면 kind·id·name·mimeType만(크기·만든 시각·appProperties는 빠짐)
+  const pick = (o, fields) => {
+    if (!fields) return { kind: "drive#file", id: o.id, name: o.name, mimeType: o.mimeType };
+    const out = {};
+    for (const k of fields.split(",").map(x => x.trim()).filter(Boolean)) if (o[k] !== undefined) out[k] = o[k];
+    return out;
+  };
+  const trashedOf = f => f.trashed || (f.parents || []).some(p => d.files.get(p)?.trashed);
+  const view = f => {
+    const o = { id: f.id, name: f.name, mimeType: f.mimeType, parents: [...f.parents], trashed: trashedOf(f), createdTime: f.createdTime, description: f.description };
+    if (f.bytes) o.size = String(f.bytes.length);
+    else if (f.fakeSize) o.size = String(f.fakeSize);
+    if (f.appProperties) o.appProperties = { ...f.appProperties };
+    return o;
+  };
+  const failIf = k => { if (d.failNext[k]) { const e = d.failNext[k]; delete d.failNext[k]; throw new Error(e); } };
+  const unq = s => s.replace(/\\(.)/g, "$1");
+  const parseQ = q => {
+    const conds = [];
+    let rest = q.replace(/ and appProperties has \{ key='([A-Za-z]+)' and value='((?:[^'\\]|\\.)*)' \}/g, (_, k, v) => { conds.push(f => f.appProperties?.[k] === unq(v)); return ""; });
+    for (const part of rest.split(" and ")) {
+      let m;
+      if ((m = /^'((?:[^'\\]|\\.)*)' in parents$/.exec(part))) { const p = unq(m[1]); conds.push(f => f.parents.includes(p)); }
+      else if (part === "trashed = false") conds.push(f => !trashedOf(f));
+      else if (part === `mimeType != '${FOLDER_MIME}'`) conds.push(f => f.mimeType !== FOLDER_MIME);
+      else throw new Error("가짜 드라이브가 모르는 질의: " + part);
+    }
+    return f => conds.every(c => c(f));
+  };
+  const Drive = {
+    Files: {
+      create(res, blob, opt = {}) {
+        d.calls.push(["create", res.name]);
+        failIf("create");
+        const id = "drv" + String(++d.seq).padStart(8, "0") + "XyZ";
+        const bytes = blob ? Uint8Array.from(blob.bytes.map(b => (b + 256) % 256)) : null;
+        const f = { id, name: String(res.name), mimeType: res.mimeType || (blob ? blob.type : "application/octet-stream"), parents: [...(res.parents || [])],
+          trashed: false, createdTime: new Date(clock.now + d.seq).toISOString(), description: res.description, appProperties: res.appProperties ? { ...res.appProperties } : undefined, bytes };
+        for (const [k, v] of Object.entries(f.appProperties || {})) if (Buffer.byteLength(k + v, "utf8") > 124) throw new Error("appProperties가 너무 깁니다: " + k);
+        d.files.set(id, f);
+        if (d.afterCreate) { const fn = d.afterCreate; d.afterCreate = null; fn(f); }
+        return pick(view(f), opt.fields);
+      },
+      get(id, o = {}) {
+        d.calls.push(["get", id]);
+        failIf("get");
+        if (o.alt) throw new Error("가짜: alt=media는 쓰지 않습니다");
+        const f = d.files.get(id);
+        if (!f) throw new Error("API call to drive.files.get failed with error: File not found: " + id);
+        return pick(view(f), o.fields);
+      },
+      list(o = {}) {
+        d.calls.push(["list", o.q]);
+        failIf("list");
+        if (d.onList) { const fn = d.onList; d.onList = null; fn(o); }
+        const inner = /files\(([^)]*)\)/.exec(o.fields || "")?.[1];
+        let all = [...d.files.values()].filter(parseQ(o.q || ""));
+        if (o.orderBy === "createdTime desc") all.sort((a, b) => (a.createdTime < b.createdTime ? 1 : a.createdTime > b.createdTime ? -1 : 0));
+        // 다음 쪽 표시는 진짜처럼 ~!!~·+·/·= 글자를 섞음, 모르는 표시는 드라이브처럼 오류
+        let from = 0;
+        if (o.pageToken !== undefined) {
+          const m = /^~!!~AI9\+\/p(\d+)==$/.exec(o.pageToken);
+          if (!m) throw new Error("API call to drive.files.list failed with error: Invalid Value");
+          from = Number(m[1]);
+        }
+        const size = o.pageSize || 100;
+        const page = all.slice(from, from + size).map(f => pick(view(f), inner));
+        const out = { files: page };
+        const wantNext = !o.fields || o.fields.split(",").map(x => x.trim()).includes("nextPageToken");
+        if (from + size < all.length && wantNext) out.nextPageToken = "~!!~AI9+/p" + (from + size) + "==";
+        return out;
+      },
+      update(res, id) {
+        d.calls.push(["update", id]);
+        failIf("update");
+        const f = d.files.get(id);
+        if (!f) throw new Error("File not found: " + id);
+        if (res.trashed !== undefined) f.trashed = !!res.trashed;
+        if (res.appProperties) {
+          const ap = { ...(f.appProperties || {}) };
+          for (const [k, v] of Object.entries(res.appProperties)) { if (v === null) delete ap[k]; else ap[k] = String(v); }
+          f.appProperties = ap;
+        }
+        return pick(view(f));
+      }
+    },
+    About: { get(o) { d.calls.push(["about", o?.fields]); return { storageQuota: { ...d.quota } }; } }
+  };
+  // 시험용 — 운영자가 드라이브에서 한 것처럼
+  d.trash = (id, v = true) => { d.files.get(id).trashed = v; };
+  // 시험용 — 이 앱이 만든 파일을 바로 넣기(내용 없이 크기만 흉내 낼 수 있음)
+  d.addFile = o => {
+    const id = "drv" + String(++d.seq).padStart(8, "0") + "XyZ";
+    d.files.set(id, { id, name: o.name ?? "넣은 파일.pdf", mimeType: o.mimeType ?? "application/octet-stream", parents: [...(o.parents ?? [])], trashed: !!o.trashed,
+      createdTime: new Date(clock.now + d.seq).toISOString(), appProperties: o.appProperties && o.appProperties.hoId && !o.unpublished && !("pub" in o.appProperties) ? { ...o.appProperties, pub: "1" } : o.appProperties, bytes: o.bytes ? Uint8Array.from(o.bytes) : null, fakeSize: o.size });
+    return id;
+  };
+  d.rename = (id, name) => { d.files.get(id).name = name; };
+  d.Drive = Drive;
+  d.view = view;
+  return d;
+}
+
+// 가짜 스크립트 캐시 — 시계 기준 만료
+function makeCache(clock) {
+  const m = new Map();
+  return {
+    m,
+    api: {
+      get: k => { const x = m.get(k); if (!x || x.until <= clock.now) { m.delete(k); return null; } return x.v; },
+      put: (k, v, ttl) => { if (typeof v !== "string") throw new Error("캐시는 문자열만"); m.set(k, { v, until: clock.now + (ttl ?? 600) * 1000 }); },
+      remove: k => { m.delete(k); }
+    }
+  };
+}
+
 export function makeServer(opt = {}) {
   const clock = { now: opt.now ?? NOW };
+  const drive = makeDrive(clock);
+  const cache = makeCache(clock);
+  const fetches = [];
   const ss = new FakeSpreadsheet({ quotePrefix: opt.quotePrefix, maxRows: opt.maxRows });
-  const lock = { ok: true, held: 0, released: 0, waits: [] };
+  // hook(n) — n번째 잠금 시도 때 불림(false를 돌려주면 그 시도만 실패, 시도 사이에 일어난 일을 흉내 낼 때)
+  const lock = { ok: true, held: 0, released: 0, waits: [], tries: 0, hook: null };
   const props = new Map();
   const triggers = [];
   const logs = [], errors = [];
@@ -149,7 +274,7 @@ export function makeServer(opt = {}) {
     },
     LockService: {
       getScriptLock: () => ({
-        tryLock(ms) { lock.waits.push(ms); if (!lock.ok) return false; lock.held++; return true; },
+        tryLock(ms) { lock.waits.push(ms); const n = ++lock.tries; if (lock.hook && lock.hook(n) === false) return false; if (!lock.ok) return false; lock.held++; return true; },
         releaseLock() { lock.released++; }
       })
     },
@@ -163,7 +288,30 @@ export function makeServer(opt = {}) {
         return o;
       }
     },
+    Drive: drive.Drive,
+    CacheService: { getScriptCache: () => cache.api },
+    UrlFetchApp: {
+      fetch(url, o = {}) {
+        fetches.push({ url, o });
+        const m = /^https:\/\/www\.googleapis\.com\/drive\/v3\/files\/([^/?#]+)\?alt=media$/.exec(url);
+        if (!m) throw new Error("가짜: 허용하지 않은 주소 " + url);
+        if (o.followRedirects !== false || o.muteHttpExceptions !== true) throw new Error("가짜: 리디렉션·오류 처리 설정이 빠짐");
+        if (o.headers?.Authorization !== "Bearer fake-token") throw new Error("가짜: 토큰이 없음");
+        if (drive.onFetch) { const fn = drive.onFetch; drive.onFetch = null; fn(); }
+        const f = drive.files.get(decodeURIComponent(m[1]));
+        const code = drive.fetchCode ?? (f ? 200 : 404);
+        const bytes = f && f.bytes ? [...f.bytes].map(b => (b > 127 ? b - 256 : b)) : [];
+        return { getResponseCode: () => code, getContent: () => (code === 200 ? bytes : []) };
+      }
+    },
     Utilities: {
+      Charset: { UTF_8: "UTF_8" },
+      base64Decode(s) {
+        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(s) || s.length % 4) throw new Error("가짜: base64 아님");
+        return [...Buffer.from(s, "base64")].map(b => (b > 127 ? b - 256 : b));
+      },
+      base64Encode(bytes) { return Buffer.from(bytes.map(b => (b + 256) % 256)).toString("base64"); },
+      newBlob(bytes, type, name) { return { bytes: [...bytes], type, name }; },
       DigestAlgorithm: { SHA_256: "SHA_256" },
       formatDate(d, tz, fmt) {
         if (tz !== "Asia/Seoul") throw new Error("시간대: " + tz);
@@ -173,9 +321,12 @@ export function makeServer(opt = {}) {
         throw new Error("형식: " + fmt);
       },
       getUuid: opt.uuid ?? (() => randomUUID()),
-      computeDigest(alg, s) {
+      computeDigest(alg, s, cs) {
         if (alg !== "SHA_256") throw new Error("알고리즘: " + alg);
-        return [...createHash("sha256").update(String(s), "utf8").digest()].map(b => (b > 127 ? b - 256 : b));
+        if (cs !== undefined && cs !== "UTF_8") throw new Error("문자셋: " + cs);
+        const h = createHash("sha256");
+        if (Array.isArray(s)) h.update(Buffer.from(s.map(b => (b + 256) % 256))); else h.update(String(s), "utf8");
+        return [...h.digest()].map(b => (b > 127 ? b - 256 : b));
       }
     },
     PropertiesService: {
@@ -190,6 +341,7 @@ export function makeServer(opt = {}) {
       })
     },
     ScriptApp: {
+      getOAuthToken: () => "fake-token",
       getScriptId: () => ids.script,
       getProjectTriggers: () => triggers.slice(),
       deleteTrigger(t) { const i = triggers.indexOf(t); if (i >= 0) triggers.splice(i, 1); },
@@ -221,13 +373,14 @@ export function makeServer(opt = {}) {
     return out;
   };
   const s = {
-    ctx, ss, clock, lock, props, triggers, logs, errors, ids, violations,
+    ctx, ss, clock, lock, props, triggers, logs, errors, ids, violations, drive, cache: cache.m, fetches,
     get flushes() { return flushes; },
     get opens() { return opens; },
     sheet: n => ss.getSheetByName(n),
-    // 웹 앱에 POST를 보낸 것처럼 doPost를 부르고 JSON 응답을 돌려줌
-    call(body) {
-      const contents = typeof body === "string" ? body : JSON.stringify(body);
+    // 웹 앱에 POST를 보낸 것처럼 doPost를 부르고 JSON 응답을 돌려줌 — 객체면 v2 앱처럼 proto 2를 붙인 머리 한 줄(+ rest가 있으면 줄바꿈 뒤 내용),
+    // 문자열이면 그대로(옛 판·깨진 요청 시험용)
+    call(body, rest) {
+      const contents = typeof body === "string" ? body : JSON.stringify("proto" in body ? body : { proto: 2, ...body }) + (rest === undefined ? "" : "\n" + rest);
       const out = run("web", () => ctx.doPost({ postData: { contents, type: "text/plain" } }));
       if (out.getMimeType() !== "JSON") throw new Error("응답 형식이 JSON이 아닙니다");
       return JSON.parse(out.getContent());

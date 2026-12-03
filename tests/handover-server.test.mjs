@@ -324,7 +324,7 @@ test("서버 오류: 시트가 없으면 server만 돌려주고 기록에 남김
 
 test("doGet: 안내 글만", () => {
   const s = makeServer();
-  assert.match(s.web(() => s.ctx.doGet()).getContent(), /인계 공유 서버/);
+  assert.match(s.web(() => s.ctx.doGet()).getContent(), /업무 공유 서버/);
 });
 
 // ── 인계 보내기 ─────────────────────────────────────────────
@@ -336,7 +336,11 @@ test("post: 작성자는 서버가 정함, 목록에 나옴, 같은 사람이 �
   const row = s.sheet("인계").rowsOf(10)[0];
   assert.deepEqual(row.slice(0, 1).concat(row.slice(2)), ["abc123def", "2026-11-25", "09:30", "태하관", "S01", "김사감", "인계 내용", "정상", ""]);
   assert.equal(row[1], stamp(NOW));
-  assert.equal(req(s, 0, "post", P({ body: "다른 내용" })).ok, true);
+  // 같은 사람이 같은 내용을 다시 보내면(응답을 잃음) 그대로 ok, 같은 번호에 다른 내용·근무지면 거절(먼저 것을 덮거나 삼키지 않음)
+  assert.deepEqual(req(s, 0, "post", P({})), { ok: true, me: { id: "S01", name: "김사감" } });
+  const BAD = { ok: false, error: "bad", message: "같은 번호로 다른 내용의 글이 이미 있습니다 — 다시 써 주세요" };
+  assert.deepEqual(req(s, 0, "post", P({ body: "다른 내용" })), BAD);
+  assert.deepEqual(req(s, 0, "post", P({ place: "서현관" })), BAD);
   assert.equal(s.sheet("인계").rowsOf(10).length, 1);
   const l = req(s, 1, "list");
   assert.equal(l.items.length, 1);
@@ -448,7 +452,7 @@ test("ack: 입력 검사·없는 인계·취소된 인계", () => {
     { id: "abc123def", kind: "done", memo: "가".repeat(201) }, { id: "abc123def", kind: "done", memo: 3 }, { id: "x", kind: "ack" }, null]) {
     assert.equal(req(s, 1, "ack", d).error, "bad", JSON.stringify(d));
   }
-  assert.match(req(s, 1, "ack", { id: "nothere1", kind: "ack" }).message, /없는 인계/);
+  assert.match(req(s, 1, "ack", { id: "nothere1", kind: "ack" }).message, /없는 글/);
   assert.equal(req(s, 1, "ack", { id: "abc123def", kind: "done", memo: "가".repeat(200) }).ok, true);
   req(s, 0, "withdraw", { id: "abc123def" });
   assert.equal(req(s, 1, "ack", { id: "abc123def", kind: "ack" }).ok, true);
@@ -463,7 +467,7 @@ test("withdraw: 작성자만, 두 번 해도 같음, 목록에서 빠짐", () =>
   const f = req(s, 1, "withdraw", { id: "abc123def" });
   assert.equal(f.error, "forbidden");
   assert.match(f.message, /작성자만/);
-  assert.match(req(s, 0, "withdraw", { id: "nothere1" }).message, /없는 인계/);
+  assert.match(req(s, 0, "withdraw", { id: "nothere1" }).message, /없는 글/);
   assert.equal(req(s, 0, "withdraw", { id: "bad-id" }).error, "bad");
   assert.equal(req(s, 0, "withdraw", { id: "abc123def" }).ok, true);
   const row1 = s.sheet("인계").rowsOf(10)[0];
