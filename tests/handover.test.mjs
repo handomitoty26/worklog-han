@@ -12,7 +12,8 @@ const { pure: P, LIM, K } = H;
 
 const URL1 = "https://script.google.com/macros/s/AKfycbTEST1234567890/exec";
 const URL2 = "https://script.google.com/macros/s/AKfycbOTHER123456789/exec";
-const OTHER_CF = "0000abcd";
+// 다른 연결 번호(설정을 바꿀 때마다 새로 만드는 무작위 20자 — 설계 표 24)
+const OTHER_CF = "OTHERCONNECTION00000";
 const svOf = u => createHash("sha256").update(u).digest("hex").slice(0, 16);
 const SV1 = svOf(URL1), SV2 = svOf(URL2);
 const READ_FAIL = "못 보낸 글을 읽지 못했습니다 — 급한 일은 말로 전달하세요";
@@ -38,12 +39,13 @@ const file = (name, bytes) => ({ name, size: bytes.length, bytes: new Uint8Array
 let idSeq = 0;
 const nextId = () => "N" + String(++idSeq).padStart(19, "0");
 
-// 보낼 목록 항목을 손으로 만듦(sv를 주면 새 판 항목)
+// 보낼 목록 항목을 손으로 만듦(sv를 주면 새 판 항목). 글은 판 3 모양(범위·받는 사람·긴급·조치 필요), o.v2면 옛 판(v2) 모양
 function ox(op, id, o = {}) {
   const kind = o.kind || "ack";
   const x = { op, id, cf: o.cf || OTHER_CF, me: o.me === undefined ? null : o.me, at: o.at ?? NOW, tries: o.tries ?? 0 };
   if (o.sv !== undefined) x.sv = o.sv;
-  if (op === "post") Object.assign(x, { oid: "p:" + id, data: { id, date: o.date || "2026-11-25", time: "13:30", place: "", body: o.body || "본문 " + id } });
+  if (op === "post") Object.assign(x, { oid: "p:" + id, data: { id, date: o.date || "2026-11-25", time: "13:30", place: o.place || "", body: o.body || "본문 " + id,
+    ...(o.v2 ? {} : { scope: o.scope || "전체", to: o.to || ["S02"], urgent: !!o.urgent, need: !!o.need }) } });
   else if (op === "ack") Object.assign(x, { oid: `a:${id}:${kind}`, data: { id, kind, memo: "" } });
   else Object.assign(x, { oid: "w:" + id, data: { id } });
   return x;
@@ -55,7 +57,12 @@ function memStore(init = {}) {
     m, failGet: false, failSet: null,
     blocked: k => st.failSet === true || (st.failSet instanceof Set && st.failSet.has(k)),
     get(k) { if (st.failGet) throw new Error("읽기 실패"); return m.has(k) ? m.get(k) : null; },
-    set(k, v) { if (st.blocked(k)) throw new Error("저장 공간 부족"); m.set(k, String(v)); },
+    set(k, v) {
+      if (st.blocked(k)) throw new Error("저장 공간 부족");
+      // quota — 열쇠·값 글자 수 합의 한도(넘으면 쓰기 실패, 실제 브라우저의 저장 공간 가득 참 흉내)
+      if (st.quota && [...m].reduce((n, [a, b]) => n + (a === k ? 0 : a.length + b.length), 0) + k.length + String(v).length > st.quota) throw new Error("저장 공간 부족");
+      m.set(k, String(v));
+    },
     remove(k) { if (st.blocked(k)) throw new Error("지우기 실패"); m.delete(k); },
     json: k => (m.has(k) ? JSON.parse(m.get(k)) : null)
   };
@@ -128,7 +135,30 @@ function mutex(mode = "") {
   return m;
 }
 
-// 가짜 서버(gas-fake)에 붙은 앱 하나(탭 하나)
+// 탭 사이 방송(BroadcastChannel) 흉내 — 같은 bus·같은 이름의 다른 채널에만 다음 차례에 전달(보낸 채널은 받지 않음), 닫은 채널은 받지 않음
+function bcBus() {
+  const chans = new Set();
+  const bus = {
+    chans, sent: [],
+    make(name) {
+      const c = {
+        name, onmessage: null, closed: false,
+        postMessage(m) {
+          if (c.closed) throw new Error("닫힌 채널");
+          const data = JSON.parse(JSON.stringify(m));
+          bus.sent.push(data);
+          for (const o of [...chans]) if (o !== c && o.name === name) setImmediate(() => { if (!o.closed && o.onmessage) o.onmessage({ data }); });
+        },
+        close() { c.closed = true; chans.delete(c); }
+      };
+      chans.add(c);
+      return c;
+    }
+  };
+  return bus;
+}
+
+// 가짜 서버(gas-fake)에 붙은 앱 하나(탭 하나) — opt.bus를 같이 주면 탭 사이 방송을 나눔, opt.bc가 null이면 방송 없는 브라우저
 function makeClient(s, opt = {}) {
   const clock = s.clock;
   const store = opt.store || memStore();
@@ -146,6 +176,7 @@ function makeClient(s, opt = {}) {
     setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, setInterval: timers.setInterval, clearInterval: timers.clearInterval,
     AbortController, doc, locks: "locks" in opt ? opt.locks : mutex(),
     listen: f => { listeners.add(f); return () => { listeners.delete(f); }; },
+    bc: "bc" in opt ? opt.bc : (opt.bus || bcBus()).make,
     confirm: m => { log.confirm.push(m); return answers.length ? answers.shift() : true; },
     alert: m => { log.alert.push(m); },
     prompt: () => null,
@@ -176,7 +207,7 @@ function makeClient(s, opt = {}) {
         hold.then(() => {
           let status = 200, text;
           if (fixed) ({ status, text } = fixed);
-          else { srv.clock.now = clock.now; text = JSON.stringify(srv.call(o.body)); }
+          else { srv.clock.now = clock.now; text = srv.callRaw(o.body); }
           if (drop) return reject(new TypeError("Failed to fetch"));
           resolve({ status, text: () => Promise.resolve(text) });
         });
@@ -187,7 +218,8 @@ function makeClient(s, opt = {}) {
   const t = ho._t;
   return {
     ho, t, S: t.S, store, net, log, answers, timers, env, flush, listeners, saved,
-    fire(key) { [...listeners].forEach(f => f({ key })); },
+    // newValue를 주면 저장소 알림에 바뀐 값을 함께 실음(브라우저 storage 이벤트처럼)
+    fire(key, newValue) { [...listeners].forEach(f => f(newValue === undefined ? { key } : { key, newValue })); },
     async tick(ms) { timers.advance(ms); await flush(); },
     async jump(ms) { timers.jump(ms); await flush(); },
     async connect(code, o = {}) {
@@ -196,11 +228,15 @@ function makeClient(s, opt = {}) {
       ho.start();
       await flush();
     },
-    // 글 쓰기 칸으로 한 건 올림 — 글 번호를 돌려줌
+    // 글 쓰기 칸으로 한 건 올림 — 글 번호를 돌려줌. 받는 사람은 기본 "전체"(o.scope·o.pick으로 바꿈, o.scope가 null이면 안 고름), o.urgent·o.need
     async post(body, o = {}) {
       assert.equal(await t.openCompose(), "");
       const id = t.S.draft.id;
       t.editDraft(o.place === undefined ? { body } : { body, place: o.place });
+      if (o.scope !== null) t.editDraft({ scope: o.scope || "전체" });
+      for (const p of o.pick || []) t.editDraft({ toggle: p });
+      if (o.urgent) t.editDraft({ urgent: true });
+      if (o.need) t.editDraft({ need: true });
       assert.equal(await t.submitPost(), o.expect ?? "");
       await flush();
       return id;
@@ -277,14 +313,16 @@ test("순수 함수 — 자르기·코드·주소·설정·날짜·모양 검사
     "https://evil.example/macros/s/AKfycbTEST1234567890/exec", "https://script.google.com/macros/s/short/exec", 5]) assert.equal(P.validUrl(u), false, String(u));
   assert.ok(P.validCode("ABCDEFGH2345"));
   for (const c of ["ABCDEFGHI345", "ABCDEFGHO345", "ABCDEFGH0345", "ABCDEFGH1345", "abcdefgh2345", "ABCDEFGH234"]) assert.equal(P.validCode(c), false, c);
-  assert.equal(P.fnv(""), "811c9dc5");
-  assert.match(P.cfOf(URL1, "ABCDEFGH2345"), /^[0-9a-f]{8}$/);
-  assert.notEqual(P.cfOf(URL1, "ABCDEFGH2345"), P.cfOf(URL2, "ABCDEFGH2345"));
-  assert.notEqual(P.cfOf(URL1, "ABCDEFGH2345"), P.cfOf(URL1, "ABCDEFGH2346"));
+  // 지문 함수(fnv·cfOf)는 없어짐 — 연결 번호는 무작위 20자(설계 표 24)
+  assert.equal(P.fnv, undefined);
+  assert.equal(P.cfOf, undefined);
 
-  const def = { enabled: false, url: "", code: "", place: "" };
+  const def = { enabled: false, url: "", code: "", place: "", cid: "", sid: "" };
   for (const r of [null, undefined, "{", "[1]", "5"]) assert.deepEqual(P.parseCfg(r), def);
-  assert.deepEqual(P.parseCfg(JSON.stringify({ enabled: true, url: URL1, code: "" })), { enabled: false, url: URL1, code: "", place: "" });
+  assert.deepEqual(P.parseCfg(JSON.stringify({ enabled: true, url: URL1, code: "" })), { enabled: false, url: URL1, code: "", place: "", cid: "", sid: "" });
+  // 연결 번호 — 영숫자 20자만 받음
+  assert.equal(P.parseCfg(JSON.stringify({ url: URL1, code: "ABCDEFGH2345", cid: OTHER_CF })).cid, OTHER_CF);
+  for (const cid of ["short", OTHER_CF + "1", "OTHERCONNECTION0000-", 5, null]) assert.equal(P.parseCfg(JSON.stringify({ url: URL1, cid })).cid, "", String(cid));
   assert.equal(P.parseCfg(JSON.stringify({ enabled: "true", url: URL1, code: "ABCDEFGH2345" })).enabled, false);
   assert.equal(P.parseCfg(JSON.stringify({ enabled: true, url: "http://x", code: "ABCDEFGH2345" })).enabled, false);
   const full = P.parseCfg(JSON.stringify({ enabled: true, url: URL1, code: "ABCDEFGH2345", place: "가".repeat(40) }));
@@ -302,7 +340,13 @@ test("순수 함수 — 자르기·코드·주소·설정·날짜·모양 검사
   assert.equal(P.stampMs(stamp(NOW)), NOW);
   assert.ok(Number.isNaN(P.stampMs("2026-11-25T12:00:00Z")));
   assert.ok(P.meOk({ id: "S01", name: "김" }));
-  for (const m of [null, { id: "S1", name: "김" }, { id: "S01", name: "" }, { id: "S01", name: "가".repeat(41) }, { id: "S01" }]) assert.equal(P.meOk(m), false);
+  // 소속(team)은 없거나 ""·사감·교사만(설계 — 소속 칸)
+  for (const team of ["", "사감", "교사"]) assert.ok(P.meOk({ id: "S01", name: "김", team }), team);
+  for (const m of [null, { id: "S1", name: "김" }, { id: "S01", name: "" }, { id: "S01", name: "가".repeat(41) }, { id: "S01" },
+    { id: "S01", name: "김", team: "행정" }, { id: "S01", name: "김", team: 5 }]) assert.equal(P.meOk(m), false, JSON.stringify(m));
+  // 사감 ID 번호순(서버 sidSort_와 같음) · 와/과
+  assert.deepEqual(P.sidSort(["S10", "S02", "S1", "S01", "T01"]), ["S01", "S1", "T01", "S02", "S10"]);
+  assert.deepEqual(["김사감", "이교사", "박", "A"].map(P.wa), ["과", "와", "과", "와"]);
 
   // 보낼 목록 항목 — 서버 주소 지문·사감 ID 필수(옛 v1 항목은 다른 열쇠, 결정 11), 새 글은 20자 번호, 확인·삭제는 옛 짧은 번호 글에도
   const good = ox("post", id20("abcd1"), { sv: SV1, me: "S01" });
@@ -319,7 +363,20 @@ test("순수 함수 — 자르기·코드·주소·설정·날짜·모양 검사
     [{ from: { id: id20("old"), at: -1 } }, false], [{ from: { id: id20("old") } }, false], [{ from: null }, false], [{ from: "x" }, false]
   ];
   for (const [ch, want] of cases) assert.equal(P.validOx({ ...good, ...ch }), want, JSON.stringify(ch));
+  // 판 3 글 — 범위·받는 사람(번호순·겹침 없음·1~50명)·긴급·조치 필요는 꼭 있어야 함, 연결 번호는 20자
+  const dcases = [
+    [{ scope: "사감" }, true], [{ scope: "직접" }, true], [{ scope: "태하관" }, false], [{ scope: undefined }, false],
+    [{ to: ["S02", "S10"] }, true], [{ to: ["S10", "S02"] }, false], [{ to: ["S02", "S02"] }, false], [{ to: [] }, false], [{ to: ["X01"] }, false],
+    [{ to: "S02" }, false], [{ to: Array.from({ length: 50 }, (_, i) => "S" + String(i + 1).padStart(2, "0")) }, true],
+    [{ to: Array.from({ length: 51 }, (_, i) => "S" + String(i + 1).padStart(2, "0")) }, false],
+    [{ urgent: true, need: true }, true], [{ urgent: 1 }, false], [{ need: undefined }, false]
+  ];
+  for (const [ch, want] of dcases) assert.equal(P.validOx({ ...good, data: { ...good.data, ...ch } }), want, JSON.stringify(ch).slice(0, 60));
+  assert.equal(P.validOx({ ...good, cf: "aaaa1111" }), false);
   assert.equal(P.validOx(ox("post", "abcd1", { sv: SV1, me: "S01" })), false);
+  // 옛 판(v2) 글 모양 — 새 검사는 받지 않고 옮기기 검사(validOx2)만 받음
+  const old2 = ox("post", id20("old2"), { sv: SV1, me: "S01", v2: true });
+  assert.deepEqual([P.validOx(old2), P.validOx2(old2), P.validOx2({ ...old2, sv: undefined }), P.validOx2(ox("ack", "abcd1", { kind: "done", sv: SV1, me: "S01" }))], [false, true, false, true]);
   const ack = ox("ack", "abcd1", { kind: "done", sv: SV1, me: "S01" });
   assert.ok(P.validOx(ack));
   assert.equal(P.validOx({ ...ack, oid: "a:abcd1:ack" }), false);
@@ -372,8 +429,11 @@ test("순수 함수 — 자르기·코드·주소·설정·날짜·모양 검사
   // 못 보낸 글 한 항목
   const fp = { op: "post", id: id20("f"), body: "본문", place: "", msg: "m", at: NOW };
   assert.ok(P.validFail(fp));
-  for (const ch of [{ body: "가".repeat(2001) }, { body: 5 }, { place: 5 }, { place: "가".repeat(31) }, { at: -1 }, { id: "a-b" }, { msg: 5 }, { op: "x" }])
+  for (const ch of [{ body: "가".repeat(2001) }, { body: 5 }, { place: 5 }, { place: "가".repeat(31) }, { at: -1 }, { id: "a-b" }, { msg: 5 }, { op: "x" },
+    { cid: "short" }, { cid: 5 }, { chk: -1 }, { chk: "x" }])
     assert.equal(P.validFail({ ...fp, ...ch }), false, JSON.stringify(ch).slice(0, 40));
+  // 연결 번호(cid)·옮긴 옛 글의 확인 시각(chk)
+  assert.ok(P.validFail({ ...fp, cid: OTHER_CF, chk: NOW }));
   assert.ok(P.validFail({ op: "ack", id: "abcd1", kind: "done", snip: "s", msg: "m", at: 1 }));
   assert.equal(P.validFail({ op: "ack", id: "abcd1", kind: "seen", snip: "s", msg: "m", at: 1 }), false);
   assert.ok(P.validFail({ op: "withdraw", id: "abcd1", snip: "", msg: "m", at: 1 }));
@@ -399,8 +459,26 @@ test("파일 이름 규칙 — 앱(fileName)과 서버(fileName_)가 같은 결�
 
 test("서버 응답 판정", () => {
   const me = { id: "S01", name: "김사감" };
-  const resp = (body, status = 200) => ({ kind: "resp", status, body });
+  // 판 3 서버 응답(proto 칸을 붙임) · 판을 그대로 넣는 raw
+  const raw3 = (body, status = 200) => ({ kind: "resp", status, body });
+  const resp = (body, status = 200) => raw3(body && typeof body === "object" && !Array.isArray(body) ? { proto: 3, ...body } : body, status);
   const ODD = { k: "retry", msg: "서버 응답이 이상합니다" };
+  // 판이 다르면(없음·2·"3") 다른 판정보다 먼저 "proto" — 옛 서버의 거절도 글마다 영구 거절로 받지 않음(설계 표 28·36)
+  const PROTO = { k: "proto", msg: "앱을 새로 고쳐 주세요 — 서버 판이 바뀌었습니다(보낼 글은 그대로 남아 있습니다)" };
+  for (const pv of [undefined, 2, "3", 4]) {
+    assert.deepEqual(P.judge(raw3({ ok: true, me, items: [], proto: pv })), PROTO, String(pv));
+    assert.deepEqual(P.judge(raw3({ ok: false, error: "bad", message: "없는 글", proto: pv })), PROTO, String(pv));
+    assert.deepEqual(P.judge(raw3({ ok: false, error: "auth", proto: pv })), PROTO, String(pv));
+  }
+  // 상태가 200이 아니거나 객체가 아니면 판보다 먼저 "이상함"
+  assert.deepEqual(P.judge(raw3({ ok: true, me }, 500)), ODD);
+  // 점검 중 — 다시 해 볼 일(바쁨처럼), 서버 문구를 그대로
+  assert.deepEqual(P.judge(resp({ ok: false, error: "maint", message: "점검 중입니다 — 잠시 뒤 다시 됩니다" })),
+    { k: "retry", msg: "점검 중입니다 — 잠시 뒤 다시 됩니다", busy: true, maint: true, smsg: "점검 중입니다 — 잠시 뒤 다시 됩니다" });
+  assert.deepEqual(P.judge(resp({ ok: false, error: "maint" })), { k: "retry", msg: "점검 중입니다", busy: true, maint: true, smsg: "점검 중입니다" });
+  // 소속은 me에 함께(없으면 "")
+  assert.deepEqual(P.judge(resp({ ok: true, me: { ...me, team: "교사" } })).me, { ...me, team: "교사" });
+  assert.equal(P.judge(resp({ ok: true, me: { ...me, team: "행정" } })).k, "retry");
   assert.deepEqual(P.judge(null), { k: "net" });
   assert.deepEqual(P.judge({ kind: "net" }), { k: "net" });
   assert.deepEqual(P.judge(resp({ ok: true, me }, 500)), ODD);
@@ -412,7 +490,7 @@ test("서버 응답 판정", () => {
   assert.deepEqual(P.judge(resp({ ok: true, me, items: [] }), () => { throw new Error("x"); }), ODD);
   const ok = P.judge(resp({ ok: true, me: { ...me, code: "비밀" }, items: [] }), b => Array.isArray(b.items));
   assert.equal(ok.k, "ok");
-  assert.deepEqual(ok.me, me);
+  assert.deepEqual(ok.me, { ...me, team: "" });
   assert.deepEqual(P.judge(resp({ ok: false, error: "auth" })), { k: "auth" });
   assert.deepEqual(P.judge(resp({ ok: false, error: "bad", message: "  없는 글입니다 " })), { k: "reject", err: "bad", msg: "없는 글입니다" });
   assert.deepEqual(P.judge(resp({ ok: false, error: "forbidden", message: "작성자만 취소할 수 있습니다" })), { k: "reject", err: "forbidden", msg: "작성자만 취소할 수 있습니다" });
@@ -426,88 +504,178 @@ test("서버 응답 판정", () => {
   assert.deepEqual(P.judge(resp({ ok: "true", me })), { k: "retry", msg: "서버 오류" });
 });
 
-test("받은 항목 정리 — 모양 검사·확인 겹침·길이·정렬·200건", () => {
+test("받은 항목 정리 — 판 3 모양·옛 글(v2)·확인은 사감마다 한 건·조치 완료·받는 사람·400건(미조치 먼저)·명단·문장·받는 사람 계산", () => {
   const at = stamp(NOW);
-  const good = { id: "abcd1", at, date: "2026-11-25", time: "13:30", place: "태하관", sid: "S01", name: "김사감", body: "본문", acks: [] };
+  const good = { id: "abcd1", at, date: "2026-11-25", time: "13:30", place: "태하관", sid: "S01", name: "김사감", body: "본문", v: 3, bad: false, scope: "전체",
+    urgent: false, need: false, to: [{ id: "S02", name: "이사감", on: true }], adds: [], acks: [], done: null };
   assert.deepEqual(P.cleanItem(good), good);
   assert.equal(P.cleanItem(null), null);
-  for (const ch of [{ id: "a" }, { at: "2026-11-25 12:00" }, { sid: "X01" }, { body: 5 }, { id: undefined }]) assert.equal(P.cleanItem({ ...good, ...ch }), null, JSON.stringify(ch));
+  for (const ch of [{ id: "a" }, { at: "2026-11-25 12:00" }, { sid: "X01" }, { body: 5 }, { id: undefined }, { v: 1 }, { v: undefined }, { v: "3" },
+    { scope: "태하관" }, { scope: undefined }]) assert.equal(P.cleanItem({ ...good, ...ch }), null, JSON.stringify(ch));
+  // 옛 글(v2) — 범위·받는 사람·긴급·조치 필요가 없음(와도 버림), bad 표시도 판 3에만
+  const o2 = P.cleanItem({ ...good, v: 2, bad: true, scope: "사감", urgent: true, need: true, adds: [{ at, ids: ["S03"] }] });
+  assert.deepEqual([o2.v, o2.bad, o2.scope, o2.urgent, o2.need, o2.to, o2.adds], [2, false, "", false, false, [], []]);
+  // 망가진 판 3 글(bad) — 범위가 없어도 받되 받는 사람·긴급·조치 필요는 없음(누구에게도 "나에게"로 세지 않음)
+  const b3 = P.cleanItem({ ...good, bad: true, scope: "", urgent: true, need: true });
+  assert.deepEqual([b3.v, b3.bad, b3.scope, b3.urgent, b3.need, b3.to], [3, true, "", false, false, []]);
+  // 긴급·조치 필요는 true만
+  const t3 = P.cleanItem({ ...good, urgent: "true", need: 1 });
+  assert.deepEqual([t3.urgent, t3.need], [false, false]);
+  // 받는 사람 — 겹침·모양 틀린 사람 뺌, on은 true만
+  const to = [{ id: "S03", name: "박", on: true }, { id: "S03", name: "박2", on: true }, { id: "X1", name: "x" }, { id: "S04", name: "최", on: "true" }, { id: "S05", name: 5 }, "x"];
+  assert.deepEqual(P.cleanItem({ ...good, to }).to, [{ id: "S03", name: "박", on: true }, { id: "S04", name: "최", on: false }]);
+  // 더한 기록 — 모양 맞는 ID만
+  const adds = [{ at, ids: ["S03", "X", 5, "S04"] }, { at: "어제", ids: ["S05"] }, { at, ids: [] }, { at, ids: "S06" }];
+  assert.deepEqual(P.cleanItem({ ...good, adds }).adds, [{ at, ids: ["S03", "S04"] }]);
+  // 조치 완료 — 글마다 한 건, 메모 200자
+  const done = { sid: "S02", name: "이사감", at, memo: "라".repeat(200) };
+  assert.deepEqual(P.cleanItem({ ...good, done: { ...done, kind: "done" } }).done, done);
+  for (const ch of [{ memo: "라".repeat(201) }, { memo: 5 }, { memo: undefined }, { sid: "X" }, { at: "어제" }, { name: 5 }])
+    assert.equal(P.cleanItem({ ...good, done: { ...done, ...ch } }).done, null, JSON.stringify(ch).slice(0, 40));
+  // 미조치 — 판 3 정상·조치 필요·완료 없음(보내는 중인 내 완료는 완료로 세지 않음)
+  const need = P.cleanItem({ ...good, need: true });
+  assert.deepEqual([P.isOpen(need), P.isOpen(P.cleanItem({ ...good, need: true, done })), P.isOpen({ ...need, done: { ...done, pending: true } }),
+    P.isOpen(P.cleanItem({ ...good, v: 2, need: true })), P.isOpen(P.cleanItem({ ...good, bad: true, need: true })), P.isOpen(P.cleanItem(good))],
+    [true, false, true, false, false, false]);
+  // 받는 사람 ID
+  assert.deepEqual([P.rcpts(P.cleanItem(good)), P.rcpts(o2), P.rcpts(b3)], [["S02"], [], []]);
   // 어긋난 항목은 잘라 보여 주지 않고 버림(감사실장 P3-16)
   for (const ch of [{ date: "2026-02-30" }, { date: "" }, { time: "25:00" }, { time: "9:30" }, { place: "가".repeat(31) }, { place: 5 },
     { name: "나".repeat(41) }, { name: 5 }, { body: "다".repeat(2001) }])
     assert.equal(P.cleanItem({ ...good, ...ch }), null, JSON.stringify(ch).slice(0, 40));
   const c = P.cleanItem({ ...good, place: "가".repeat(30), name: "나".repeat(40), body: "다".repeat(2000), extra: "<script>" });
   assert.deepEqual([c.place.length, c.name.length, c.body.length, "extra" in c], [30, 40, 2000, false]);
+  // 확인 — 사감마다 한 건(먼저 온 것), 종류·메모 칸은 없음, 모양이 틀리면 뺌
   const acks = [
-    { sid: "S02", name: "이사감", kind: "ack", at, memo: "확인에는 메모 없음" },
-    { sid: "S02", name: "이사감", kind: "ack", at, memo: "" },
-    { sid: "S02", name: "이사감", kind: "done", at, memo: "라".repeat(201) },
-    { sid: "S03", name: "박", kind: "seen", at },
-    { sid: "bad", kind: "ack", at },
-    { sid: "S03", kind: "ack", at: "어제" },
-    { sid: "S04", name: "최".repeat(41), kind: "ack", at, memo: "" },
-    { sid: "S05", name: "정", kind: "ack", at },
-    { sid: "S02", name: "이사감", kind: "done", at, memo: "라".repeat(200) },
+    { sid: "S02", name: "이사감", at, kind: "ack", memo: "x" },
+    { sid: "S02", name: "이사감", at },
+    { sid: "bad", name: "x", at },
+    { sid: "S03", name: "박", at: "어제" },
+    { sid: "S04", name: "최".repeat(41), at },
+    { sid: "S05", at },
+    { sid: "S06", name: "정", at },
     "문자"
   ];
-  const ca = P.cleanItem({ ...good, acks }).acks;
-  assert.equal(ca.length, 2);
-  assert.deepEqual(ca[0], { sid: "S02", name: "이사감", kind: "ack", at, memo: "" });
-  assert.deepEqual([ca[1].kind, ca[1].memo.length], ["done", 200]);
+  assert.deepEqual(P.cleanItem({ ...good, acks }).acks, [{ sid: "S02", name: "이사감", at }, { sid: "S06", name: "정", at }]);
   assert.deepEqual(P.cleanItem({ ...good, acks: "x" }).acks, []);
 
   assert.deepEqual(P.cleanList(null), []);
-  const mk = (i, ms) => ({ ...good, id: "item" + i, at: stamp(ms) });
+  const mk = (i, ms, o = {}) => ({ ...good, id: "item" + i, at: stamp(ms), ...o });
   const list = P.cleanList([mk(1, NOW - 3e3), { junk: 1 }, mk(2, NOW), { ...mk(1, NOW - 1e3), body: "두 번째" }, mk(3, NOW - 2e3)]);
   assert.deepEqual(list.map(x => x.id), ["item2", "item3", "item1"]);
   assert.equal(list[2].body, "본문");
-  const capped = P.cleanList(Array.from({ length: 250 }, (_, i) => mk(i, NOW - i * 1000)));
-  assert.deepEqual([capped.length, capped[0].id, capped[199].id], [200, "item0", "item199"]);
+  // 400건 — 최신 먼저
+  const many = Array.from({ length: 500 }, (_, i) => mk(i, NOW - i * 1000));
+  const capped = P.cleanList(many);
+  assert.deepEqual([capped.length, capped[0].id, capped[399].id], [400, "item0", "item399"]);
+  // 오래된 미조치 50건은 나이와 상관없이 남고, 나머지 350칸은 최근 글로(결과는 최신 먼저)
+  const withOpen = P.cleanList(many.map((x, i) => (i >= 450 ? { ...x, need: true } : x)));
+  assert.deepEqual(withOpen.map(x => x.id), [...Array.from({ length: 350 }, (_, i) => "item" + i), ...Array.from({ length: 50 }, (_, i) => "item" + (450 + i))]);
+  // 미조치는 최대 150건(최신 것부터), 그다음 최근 글로 400건까지
+  const manyOpen = P.cleanList(many.map((x, i) => (i >= 300 ? { ...x, need: true } : x)));
+  assert.deepEqual([manyOpen.length, manyOpen.filter(P.isOpen).length], [400, 150]);
+  assert.deepEqual(["item449", "item450", "item249", "item250"].map(id => manyOpen.some(x => x.id === id)), [true, false, true, false]);
+  // keepList는 받은 목록과 같은 기준(앱이 합친 뒤 다시 줄일 때)
+  assert.deepEqual(P.keepList(manyOpen).map(x => x.id), manyOpen.map(x => x.id));
+
+  // 팀 명단 — 모양 맞는 사람만, 번호순, 소속은 사감·교사 말고는 ""
+  assert.deepEqual(P.cleanTeam([{ id: "S10", name: "가", team: "교사" }, { id: "S02", name: "나", team: "사감" }, { id: "S02", name: "중복" }, { id: "X1", name: "x" },
+    { id: "S03", name: "" }, { id: "S04", name: "다", team: "행정" }, "x"]),
+  [{ id: "S02", name: "나", team: "사감" }, { id: "S04", name: "다", team: "" }, { id: "S10", name: "가", team: "교사" }]);
+  assert.deepEqual(P.cleanTeam("x"), []);
+  // 자주 쓰는 문장 — 앞뒤 공백 정리, 분류 10자·문장 100자, 겹침 빼기, 분류 8개·문장 40개
+  assert.deepEqual(P.cleanPhrases([{ cat: " 점호 ", text: " 점호 끝 " }, { cat: "점호", text: "점호 끝" }, { cat: "가".repeat(11), text: "x" }, { cat: "a", text: "나".repeat(101) },
+    { cat: "", text: "x" }, { cat: "a", text: 5 }, "x"]), [{ cat: "점호", text: "점호 끝" }]);
+  assert.deepEqual(P.cleanPhrases(Array.from({ length: 9 }, (_, i) => ({ cat: "c" + i, text: "t" }))).map(p => p.cat), ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"]);
+  assert.equal(P.cleanPhrases(Array.from({ length: 50 }, (_, i) => ({ cat: "c", text: "t" + i }))).length, 40);
+  assert.deepEqual(P.cleanPhrases("x"), []);
+
+  // 글 쓰기의 받는 사람 — 서버 groupOf_와 같은 계산(작성자 뺌·번호순), 직접은 지금 명단에 있는 사람만
+  const team = [{ id: "S01", name: "김", team: "사감" }, { id: "S02", name: "이", team: "사감" }, { id: "S03", name: "박", team: "교사" }, { id: "S10", name: "최", team: "" }];
+  assert.deepEqual(P.toOf(team, "S01", "전체", []), ["S02", "S03", "S10"]);
+  assert.deepEqual(P.toOf(team, "S01", "사감", []), ["S02"]);
+  assert.deepEqual(P.toOf(team, "S03", "교사", []), []);
+  assert.deepEqual(P.toOf(team, "S01", "직접", ["S10", "S03", "S01", "S99", "S03"]), ["S03", "S10"]);
+  assert.deepEqual(P.toOf(team, "S01", "직접", "x"), []);
+  assert.equal(P.toOf(team, "S01", "태하관", []), null);
 });
 
-test("화면 목록 합치기·확인 안 한 것 판정", () => {
-  const me = { id: "S01", name: "김사감" };
-  const cf = "aaaa1111";
-  const it = (id, sid, ms, acks = []) => ({ id, at: stamp(ms), date: "2026-11-25", time: "10:00", place: "", sid, name: sid === "S01" ? "김사감" : "이사감", body: id, acks });
-  const cache = { items: [it("itemA", "S02", NOW - DAY), it("itemB", "S01", NOW - 2 * DAY), it("itemOld", "S02", NOW - 15 * DAY)] };
+test("받는 사람 계산 — 앱(toOf)과 서버(groupOf_)가 같은 결과", () => {
+  const s = boot();
+  // 서버 명단(중지 포함) → 앱이 받는 명단(사용 중인 사람만)
+  const staff = [["S10", "교사", true], ["S02", "사감", true], ["S03", "사감", false], ["S01", "사감", true], ["S04", "교사", true], ["S05", "", true], ["S100", "사감", true], ["S09", "교사", true]]
+    .map(([id, team, on]) => ({ id, name: "이름" + id, team, on }));
+  const team = P.cleanTeam(staff.filter(x => x.on).map(({ id, name, team: tm }) => ({ id, name, team: tm })));
+  for (const scope of ["전체", "사감", "교사"]) for (const meId of ["S01", "S04", "S03", "S05", "S99"])
+    assert.deepEqual(P.toOf(team, meId, scope, []), J(s.ctx.groupOf_(staff, scope, meId)), scope + " " + meId);
+  assert.deepEqual(P.sidSort(staff.map(x => x.id)), J(s.ctx.sidSort_(staff.map(x => x.id))));
+});
+
+test("화면 목록 합치기·확인 안 한 것 판정(칩·나에게·툴바·켤 때 알림이 모두 이 규칙 하나)", () => {
+  const me = { id: "S01", name: "김사감", team: "사감" };
+  const cf = OTHER_CF;
+  const team = [{ id: "S01", name: "김사감", team: "사감" }, { id: "S02", name: "이사감", team: "사감" }, { id: "S03", name: "박교사", team: "교사" }];
+  const it = (id, sid, ms, o = {}) => P.cleanItem({ id, at: stamp(ms), date: "2026-11-25", time: "10:00", place: "", sid, name: sid === "S01" ? "김사감" : "이사감", body: id,
+    v: 3, scope: "전체", to: [{ id: sid === "S01" ? "S02" : "S01", name: "x", on: true }], acks: [], ...o });
+  const cache = { items: [it("itemA", "S02", NOW - DAY), it("itemB", "S01", NOW - 2 * DAY), it("itemOld", "S02", NOW - 15 * DAY), it("itemOpen", "S02", NOW - 30 * DAY, { need: true })], team };
   const snapshot = J(cache);
-  const post = (id, o = {}) => ({ ...ox("post", id, { cf, me: "S01", sv: SV1 }), data: { id, date: "2026-11-25", time: "11:00", place: " 태하관 ", body: "새 글" }, ...o });
+  const post = (id, o = {}) => { const x = ox("post", id, { cf, me: "S01", sv: SV1, to: ["S02", "S03", "S09"], need: true }); x.data.place = " 태하관 "; return { ...x, ...o }; };
   const box = [
     post("itemP"),
     post("itemA"),
     ox("withdraw", "itemB", { cf, me: "S01", sv: SV1 }),
     ox("ack", "itemA", { cf, me: "S01", sv: SV1 }),
-    post("itemF", { cf: "bbbb2222", me: "S03" }),
-    post("itemG", { cf: "bbbb2222", me: "S01" })
+    post("itemF", { me: "S03" }),
+    post("itemG", { cf: "bbbb2222" }),
+    ox("ack", "itemOpen", { kind: "done", cf, me: "S01", sv: SV1 })
   ];
   const v = P.mergeView(cache, box, cf, me, NOW, SV1);
-  assert.deepEqual(v.map(x => x.id), ["itemP", "itemG", "itemA"]);
+  // 14일 넘은 글은 빠지지만 미조치는 나이와 상관없이 남음, 삭제 예약은 바로 안 보임, 다른 사감 항목은 안 보임
+  assert.deepEqual(v.map(x => x.id), ["itemP", "itemG", "itemA", "itemOpen"]);
   const p = v[0];
-  assert.deepEqual([p.pending, p.name, p.sid, p.place, p.at, p.seq], [true, "김사감", "S01", "태하관", stamp(NOW), 0]);
+  assert.deepEqual([p.pending, p.name, p.sid, p.place, p.at, p.seq, p.v, p.scope, p.need, p.urgent], [true, "김사감", "S01", "태하관", stamp(NOW), 0, 3, "전체", true, false]);
+  // 받는 사람 이름은 받아 둔 명단에서(명단에 없으면 빈 이름)
+  assert.deepEqual(p.to, [{ id: "S02", name: "이사감", on: true }, { id: "S03", name: "박교사", on: true }, { id: "S09", name: "", on: true }]);
   assert.equal(v[1].seq, 5);
-  assert.deepEqual(v[2].acks.map(x => [x.sid, x.kind, x.pending]), [["S01", "ack", true]]);
+  assert.deepEqual(v[2].acks, [{ sid: "S01", name: "김사감", at: stamp(NOW), pending: true }]);
+  // 보내는 중인 내 조치 완료 — 표시는 하되 미조치로 셈(설계 표 15)
+  assert.deepEqual(v[3].done, { sid: "S01", name: "김사감", at: stamp(NOW), memo: "", pending: true });
+  assert.equal(P.isOpen(v[3]), true);
   assert.deepEqual(cache, snapshot);
   // 사감을 아직 모르면 보내는 중 글도 보이지 않음(누구 글인지 확인한 뒤에만)
   assert.deepEqual(P.mergeView(null, [post("itemP")], cf, null, NOW, SV1), []);
-  const already = { items: [it("itemA", "S02", NOW, [{ sid: "S01", name: "김사감", kind: "ack", at: stamp(NOW), memo: "" }])] };
+  const already = { items: [it("itemA", "S02", NOW, { acks: [{ sid: "S01", name: "김사감", at: stamp(NOW) }] })] };
   assert.equal(P.mergeView(already, [ox("ack", "itemA", { cf, me: "S01", sv: SV1 })], cf, me, NOW, SV1)[0].acks.length, 1);
+  // 이미 조치 완료된 글 — 보내는 중인 내 완료로 덮지 않음(글마다 한 건)
+  const fin = { sid: "S03", name: "박교사", at: stamp(NOW), memo: "끝" };
+  const doneItem = { items: [it("itemD", "S02", NOW, { need: true, done: fin })] };
+  assert.deepEqual(P.mergeView(doneItem, [ox("ack", "itemD", { kind: "done", cf, me: "S01", sv: SV1 })], cf, me, NOW, SV1)[0].done, fin);
   // 새 판 항목은 서버 지문·사감이 맞을 때만 보이고, 서버 지문을 아직 모르면 안 보임
   const nb = [ox("post", id20("sv1"), { cf, me: "S01", sv: SV1 }), ox("post", id20("sv2"), { cf, me: "S01", sv: SV2 }), ox("post", id20("sv3"), { cf, me: "S02", sv: SV1 })];
   assert.deepEqual(P.mergeView(null, nb, cf, me, NOW, SV1).map(x => [x.id, x.seq]), [[id20("sv1"), 0]]);
   assert.deepEqual(P.mergeView(null, nb, cf, me, NOW, ""), []);
 
+  // 판 3 — 내가 받는 사람이고 내 확인이 없으면(날짜·조치 완료와 상관없음)
   const fresh = it("itemU", "S02", NOW - 3600e3);
-  const ackBy = (sid, kind) => ({ sid, name: "x", kind, at: stamp(NOW), memo: "" });
   assert.equal(P.isUnread(fresh, me, NOW), true);
   assert.equal(P.isUnread(fresh, null, NOW), false);
   assert.equal(P.isUnread({ ...fresh, pending: true }, me, NOW), false);
   assert.equal(P.isUnread(it("itemM", "S01", NOW), me, NOW), false);
-  assert.equal(P.isUnread(it("itemO", "S02", NOW - 7 * DAY - 1000), me, NOW), false);
-  assert.equal(P.isUnread(it("itemO", "S02", NOW - 7 * DAY + 1000), me, NOW), true);
-  assert.equal(P.isUnread({ ...fresh, at: "어제" }, me, NOW), false);
-  assert.equal(P.isUnread({ ...fresh, acks: [ackBy("S03", "ack")] }, me, NOW), true);
-  assert.equal(P.isUnread({ ...fresh, acks: [ackBy("S03", "done")] }, me, NOW), false);
-  assert.equal(P.isUnread({ ...fresh, acks: [ackBy("S01", "ack")] }, me, NOW), false);
+  assert.equal(P.isUnread(it("itemOld", "S02", NOW - 60 * DAY), me, NOW), true);
+  assert.equal(P.isUnread(it("itemN", "S02", NOW, { to: [{ id: "S03", name: "박교사", on: true }] }), me, NOW), false);
+  assert.equal(P.isUnread(it("itemAdd", "S02", NOW, { to: [{ id: "S03", name: "박교사", on: true }, { id: "S01", name: "김사감", on: false }] }), me, NOW), true);
+  assert.equal(P.isUnread({ ...fresh, acks: [{ sid: "S03", name: "박", at: stamp(NOW) }] }, me, NOW), true);
+  assert.equal(P.isUnread({ ...fresh, acks: [{ sid: "S01", name: "김사감", at: stamp(NOW) }] }, me, NOW), false);
+  assert.equal(P.isUnread(it("itemDone", "S02", NOW, { need: true, done: fin }), me, NOW), true);
+  assert.equal(P.isUnread(it("itemBad", "S02", NOW, { bad: true, scope: "" }), me, NOW), false);
+  // 옛 글(v2) — 작성자 말고 모두, 7일 안, 내 확인이 없으면
+  const o2 = (ms, o = {}) => it("itemV2", "S02", ms, { v: 2, ...o });
+  assert.equal(P.isUnread(o2(NOW - 7 * DAY - 1000), me, NOW), false);
+  assert.equal(P.isUnread(o2(NOW - 7 * DAY + 1000), me, NOW), true);
+  assert.equal(P.isUnread({ ...o2(NOW), at: "어제" }, me, NOW), false);
+  assert.equal(P.isUnread(o2(NOW, { acks: [{ sid: "S03", name: "박", at: stamp(NOW) }] }), me, NOW), true);
+  assert.equal(P.isUnread(o2(NOW, { acks: [{ sid: "S01", name: "김사감", at: stamp(NOW) }] }), me, NOW), false);
+  assert.equal(P.isUnread(it("itemV2m", "S01", NOW, { v: 2 }), me, NOW), false);
 });
 
 test("꺼져 있으면 아무것도 하지 않음 — 타이머·호출·저장·잠금 없음", async () => {
@@ -557,39 +725,49 @@ test("꺼져 있으면 아무것도 하지 않음 — 타이머·호출·저장�
   assert.equal(c.store.m.has(K.outbox), false);
 });
 
-test("두 사감 끝까지 — 글 올리기·받기·확인·조치 완료·삭제", async () => {
-  const s = boot();
-  const A = makeClient(s), B = makeClient(s);
+test("두 사감 끝까지 — 글 올리기(받는 사람·조치 필요)·받기·확인·조치 완료(글마다 한 건)·삭제", async () => {
+  const s = boot(["김사감", "이사감", ["박교사", "교사"]]);
+  const A = makeClient(s), B = makeClient(s), C = makeClient(s);
   await A.connect(s.staff[0].code, { place: "태하관 1층" });
   await B.connect(s.staff[1].code);
-  assert.deepEqual(A.S.me, { id: s.staff[0].id, name: "김사감" });
-  assert.deepEqual(B.S.me, { id: s.staff[1].id, name: "이사감" });
+  await C.connect(s.staff[2].code);
+  assert.deepEqual(A.S.me, { id: s.staff[0].id, name: "김사감", team: "사감" });
+  assert.deepEqual(B.S.me, { id: s.staff[1].id, name: "이사감", team: "사감" });
+  assert.deepEqual(C.S.me, { id: s.staff[2].id, name: "박교사", team: "교사" });
   assert.equal(A.S.sv, SV1);
   const c0 = A.net.calls[0];
-  assert.deepEqual([c0.url, c0.op, c0.req.code, c0.req.proto, c0.rest], [URL1, "list", raw(s.staff[0].code), 2, null]);
-  assert.equal(c0.o.body, JSON.stringify({ proto: 2, op: "list", code: raw(s.staff[0].code), data: {} }));
+  assert.deepEqual([c0.url, c0.op, c0.req.code, c0.req.proto, c0.rest], [URL1, "list", raw(s.staff[0].code), 3, null]);
+  assert.equal(c0.o.body, JSON.stringify({ proto: 3, op: "list", code: raw(s.staff[0].code), data: {} }));
   assert.deepEqual([c0.o.method, c0.o.credentials, c0.o.cache, c0.o.redirect], ["POST", "omit", "no-store", "follow"]);
   assert.deepEqual(c0.o.headers, { "Content-Type": "text/plain;charset=utf-8" });
+  // 받아 둔 팀 명단(번호순·소속)
+  assert.deepEqual(A.S.cache.team, s.staff.map(x => ({ id: x.id, name: x.name, team: x.team })));
 
+  // 사감에게만, 조치 필요
   const body = "내일 아침 302호 점검 부탁드립니다";
-  const id = await A.post(body);
+  const id = await A.post(body, { scope: "사감", need: true });
   assert.match(id, ID20);
   assert.deepEqual(A.ops(), ["list", "post", "list"]);
   const pc = A.net.calls[1];
-  assert.deepEqual(Object.keys(pc.req.data).sort(), ["body", "date", "id", "place", "time"]);
+  assert.deepEqual(Object.keys(pc.req.data).sort(), ["body", "date", "id", "need", "place", "scope", "time", "to", "urgent"]);
+  assert.deepEqual([pc.req.data.scope, pc.req.data.to, pc.req.data.urgent, pc.req.data.need], ["사감", [s.staff[1].id], false, true]);
   assert.equal(pc.rest, null);
-  const rows = hoRows(s);
+  const rows = s.sheet("인계").rowsOf(15);
   assert.equal(rows.length, 1);
-  assert.deepEqual(rows[0], [id, stamp(s.clock.now), P.kstDay(s.clock.now), P.kstStamp(s.clock.now).slice(11, 16), "태하관 1층", s.staff[0].id, "김사감", body, "정상", ""]);
+  assert.deepEqual(rows[0], [id, stamp(s.clock.now), P.kstDay(s.clock.now), P.kstStamp(s.clock.now).slice(11, 16), "태하관 1층", s.staff[0].id, "김사감", body, "정상", "",
+    "3", "사감", s.staff[1].id, "", "예"]);
   assert.deepEqual([A.store.m.has(K.outbox), A.store.m.has(K.draft), A.S.draft], [false, false, null]);
   assert.equal(A.t.unreadCount(), 0);
   assert.deepEqual(A.t.view().map(x => [x.id, !!x.pending]), [[id, false]]);
 
   await B.ho.sync();
+  await C.ho.sync();
   const bv = B.t.view();
   assert.equal(bv.length, 1);
-  assert.deepEqual([bv[0].name, bv[0].place, bv[0].body], ["김사감", "태하관 1층", body]);
+  assert.deepEqual([bv[0].name, bv[0].place, bv[0].body, bv[0].scope, bv[0].need, bv[0].to], ["김사감", "태하관 1층", body, "사감", true, [{ id: s.staff[1].id, name: "이사감", on: true }]]);
   assert.equal(B.t.unreadCount(), 1);
+  // 교사는 받는 사람이 아니라 글이 보이지 않음(서버가 거름)
+  assert.deepEqual([C.t.view().length, C.t.unreadCount()], [0, 0]);
 
   assert.equal(await B.t.ack(id, "ack"), "");
   assert.equal(B.t.unreadCount(), 0);
@@ -602,9 +780,18 @@ test("두 사감 끝까지 — 글 올리기·받기·확인·조치 완료·삭
   const a2 = ackRows(s);
   assert.equal(a2.length, 2);
   assert.deepEqual([a2[1][3], a2[1][5]], [s.ctx.labelOf_("done"), "302호 확인함"]);
+  // 응답의 조치 완료가 바로 받아 둔 목록에
+  assert.deepEqual(B.S.cache.items[0].done, { sid: s.staff[1].id, name: "이사감", at: a2[1][4], memo: "302호 확인함" });
 
+  // 작성자도 조치 완료를 누를 수 있지만 글마다 한 건 — 먼저 적힌 것이 남음
   await A.ho.sync();
-  assert.deepEqual(A.t.view()[0].acks.map(a => [a.name, a.kind, a.memo]), [["이사감", "ack", ""], ["이사감", "done", "302호 확인함"]]);
+  assert.equal(await A.t.ack(id, "done", "내가 끝냄"), "");
+  await A.flush();
+  assert.equal(ackRows(s).length, 2);
+  const av = A.t.view()[0];
+  assert.deepEqual(av.acks.map(a => [a.sid, a.name]), [[s.staff[1].id, "이사감"]]);
+  assert.deepEqual([av.done.name, av.done.memo, av.done.pending], ["이사감", "302호 확인함", undefined]);
+  assert.equal(P.isOpen(av), false);
 
   assert.equal(await A.t.withdraw(id), "");
   assert.equal(A.t.view().length, 0);
@@ -662,8 +849,9 @@ test("글 쓰기 — 초안 바로 저장·잘림·다시 열어도 그대로·�
   assert.equal(await t.openCompose(), "");
   const d = t.S.draft;
   assert.match(d.id, ID20);
-  assert.deepEqual([d.body, d.place, d.from], ["", "서현관", null]);
-  assert.deepEqual(A.store.json(K.draft), { id: d.id, body: "", place: "서현관", from: null });
+  assert.deepEqual([d.body, d.place, d.from, d.scope, d.pick, d.urgent, d.need], ["", "서현관", null, "", [], false, false]);
+  // 초안 v2 — 받는 사람 범위·직접 고른 사람·긴급·조치 필요·연결 번호·쓴 사람(서버 주소 지문·사감 ID)까지
+  assert.deepEqual(A.store.json(K.draft), { id: d.id, body: "", place: "서현관", scope: "", pick: [], urgent: false, need: false, from: null, cid: A.S.cid, sv: A.S.sv, sid: A.S.me.id });
   assert.equal(await t.submitPost(), "내용을 적어 주세요");
   assert.equal(t.S.cmsg, "내용을 적어 주세요");
   // 2000자·30자에서 잘리고 바로 저장
@@ -671,13 +859,18 @@ test("글 쓰기 — 초안 바로 저장·잘림·다시 열어도 그대로·�
   assert.deepEqual([t.S.draft.body.length, t.S.draft.place.length, t.S.cmsg], [2000, 30, ""]);
   assert.equal(A.store.json(K.draft).body.length, 2000);
   t.editDraft({ body: "점호 전 302호 확인 부탁", place: " 태하관 " });
+  // 받는 사람을 고르기 전에는 올리지 않음(기본값 없음 — 결정 2)
+  assert.equal(await t.submitPost(), "받는 사람을 고르세요");
+  t.editDraft({ scope: "전체", need: true });
+  t.editDraft({ scope: "엉뚱", urgent: "예" });
+  assert.deepEqual([t.S.draft.scope, t.S.draft.urgent, t.S.draft.need], ["전체", false, true]);
   // 동기화·다시 열기에도 같은 초안
   await A.ho.sync();
   assert.equal(await t.openCompose(), "");
-  assert.deepEqual([t.S.draft.id, t.S.draft.body], [d.id, "점호 전 302호 확인 부탁"]);
-  // 앱을 다시 열어도(같은 저장소) 같은 글 번호·내용
+  assert.deepEqual([t.S.draft.id, t.S.draft.body, t.S.draft.scope], [d.id, "점호 전 302호 확인 부탁", "전체"]);
+  // 앱을 다시 열어도(같은 저장소) 같은 글 번호·내용·받는 사람
   const A2 = makeClient(s, { store: A.store, locks: A.env.locks });
-  assert.deepEqual(A2.t.readDraft(), { id: d.id, body: "점호 전 302호 확인 부탁", place: " 태하관 ", from: null });
+  assert.deepEqual(A2.t.readDraft(), { id: d.id, body: "점호 전 302호 확인 부탁", place: " 태하관 ", scope: "전체", pick: [], urgent: false, need: true, from: null, cid: A.S.cid, sv: A.S.sv, sid: A.S.me.id });
 
   // 보낼 목록 저장 실패 — 쓰던 글은 화면·저장소에 그대로
   A.store.failSet = new Set([K.outbox]);
@@ -705,10 +898,10 @@ test("글 쓰기 — 초안 바로 저장·잘림·다시 열어도 그대로·�
   assert.deepEqual([rows[0][4], rows[0][7]], ["태하관", "점호 전 302호 확인 부탁"]);
   assert.equal(A.ops().filter(o => o === "post").length, 1);
   assert.deepEqual([t.S.draft, A.store.m.has(K.draft), t.S.posting], [null, false, false]);
-  // 다음 글은 새 번호, 근무지는 설정 값
+  // 다음 글은 새 번호, 근무지는 설정 값, 받는 사람·조치 필요는 다시 비움
   assert.equal(await t.openCompose(), "");
   assert.notEqual(t.S.draft.id, d.id);
-  assert.equal(t.S.draft.place, "서현관");
+  assert.deepEqual([t.S.draft.place, t.S.draft.scope, t.S.draft.need], ["서현관", "", false]);
 
   // 취소 — 글이 있으면 묻고, 아니오면 그대로
   t.editDraft({ body: "버릴 글" });
@@ -736,6 +929,7 @@ test("글 쓰기 — 초안 바로 저장·잘림·다시 열어도 그대로·�
   t.editDraft({ body: "다시 저장됨" });
   assert.equal(t.S.draftWarn, "");
   assert.equal(A.store.json(K.draft).body, "다시 저장됨");
+  t.editDraft({ scope: "전체" });
 
   // 같은 글 번호를 다시 올려도(지우기 실패 뒤 앱을 다시 엶) 서버에는 한 줄
   const did = t.S.draft.id;
@@ -794,6 +988,8 @@ test("글 쓰기 — 잠금 없는 브라우저·연결 확인 전·코드 막�
   A.net.down = false;
   await A.tick(LIM.interval);
   assert.equal(A.S.me.name, "김사감");
+  assert.equal(await A.t.submitPost(), "받는 사람을 고르세요");
+  A.t.editDraft({ scope: "전체" });
   assert.equal(await A.t.submitPost(), "");
   await A.flush();
   assert.equal(hoRows(s)[0][7], "연결 전 글");
@@ -806,7 +1002,7 @@ test("인터넷 끊김 — 한 번 연결된 뒤에는 끊겨도 써 두고(다�
   A.net.down = true;
   const id = await A.post("끊김 시험");
   const x = A.t.peekOutbox()[0];
-  assert.deepEqual([x.id, x.tries, x.me, x.sv, x.att, x.cf], [id, 0, s.staff[0].id, SV1, true, A.S.runCf]);
+  assert.deepEqual([x.id, x.tries, x.me, x.sv, x.att, x.cf], [id, 0, s.staff[0].id, SV1, true, A.S.cid]);
   assert.equal(A.t.view().find(i => i.id === id).pending, true);
   assert.equal(A.S.lastErr, "연결 안 됨");
   assert.equal(A.timers.size, 1);
@@ -833,7 +1029,7 @@ test("못 보낸 글 — 원문 전체 보관, [다시 쓰기]는 새 번호로 
   await A.connect(s.staff[0].code);
   A.net.down = true;
   const body = "오래 못 보낸 글\n둘째 줄";
-  const id = await A.post(body, { place: "태하관" });
+  const id = await A.post(body, { place: "태하관", scope: "사감", urgent: true, need: true });
   // 15일 뒤에야 연결 — 서버가 날짜로 거절
   await A.jump(15 * DAY);
   A.net.down = false;
@@ -842,14 +1038,16 @@ test("못 보낸 글 — 원문 전체 보관, [다시 쓰기]는 새 번호로 
   assert.equal(hoRows(s).length, 0);
   const f = A.t.readFailed2();
   assert.equal(f.length, 1);
-  assert.deepEqual([f[0].op, f[0].id, f[0].body, f[0].place, f[0].msg], ["post", id, body, "태하관", "날짜는 14일 전부터 내일까지만 됩니다"]);
+  // 원문·근무지·긴급·조치 필요·연결 번호를 남김(받는 사람은 다시 고르게 — 남기지 않음)
+  assert.deepEqual([f[0].op, f[0].id, f[0].body, f[0].place, f[0].msg, f[0].urgent, f[0].need, f[0].cid, "to" in f[0], "scope" in f[0]],
+    ["post", id, body, "태하관", "날짜는 14일 전부터 내일까지만 됩니다", true, true, A.S.cid, false, false]);
   assert.ok(P.validFail(f[0]));
   assert.ok(A.log.notify.includes(REJECTED));
 
   // [다시 쓰기] — 쓰던 글이 있으면 묻고, 아니오면 그대로
   assert.equal(await A.t.openCompose(), "");
   A.t.editDraft({ body: "쓰던 글" });
-  const pre = { body: f[0].body, place: f[0].place, from: { id: f[0].id, at: f[0].at } };
+  const pre = { body: f[0].body, place: f[0].place, urgent: f[0].urgent, need: f[0].need, from: { id: f[0].id, at: f[0].at } };
   A.answers.push(false);
   assert.equal(await A.t.openCompose(pre), "");
   assert.equal(A.t.S.draft.body, "쓰던 글");
@@ -857,8 +1055,11 @@ test("못 보낸 글 — 원문 전체 보관, [다시 쓰기]는 새 번호로 
   assert.equal(await A.t.openCompose(pre), "");
   const d = A.t.S.draft;
   assert.notEqual(d.id, id);
-  assert.deepEqual([d.body, d.place, d.from], [body, "태하관", { id, at: f[0].at }]);
+  assert.deepEqual([d.body, d.place, d.from, d.urgent, d.need, d.scope, d.pick], [body, "태하관", { id, at: f[0].at }, true, true, "", []]);
   assert.deepEqual(A.store.json(K.draft).from, { id, at: f[0].at });
+  // 받는 사람은 다시 골라야 올림
+  assert.equal(await A.t.submitPost(), "받는 사람을 고르세요");
+  A.t.editDraft({ scope: "전체" });
   assert.equal(await A.t.submitPost(), "");
   await A.flush();
   assert.deepEqual(hoRows(s).map(r => [r[0], r[7]]), [[d.id, body]]);
@@ -868,7 +1069,7 @@ test("못 보낸 글 — 원문 전체 보관, [다시 쓰기]는 새 번호로 
   const many = Array.from({ length: 20 }, (_, i) => ({ op: "post", id: id20("old" + String(i).padStart(2, "0")), body: "본문" + i, place: "", msg: "m", at: 1000 + i }));
   A.store.m.set(K.failed2, JSON.stringify(many));
   assert.equal(await A.t.openCompose(), "");
-  A.t.editDraft({ body: "21번째" });
+  A.t.editDraft({ body: "21번째", scope: "전체" });
   assert.equal(await A.t.submitPost(), "못 보낸 글이 20건입니다 — 못 보낸 글을 먼저 정리해 주세요");
   assert.equal(A.t.S.draft.body, "21번째");
   assert.equal(await A.t.dropFailed(many[3].id, 999), true);
@@ -898,12 +1099,12 @@ test("서버가 받지 않은 글(겹친 번호) — 못 보낸 글로, 가득 �
   await B.connect(s.staff[1].code);
   const idA = await A.post("김사감 글");
   // 같은 번호의 글을 다른 사감 보낼 목록에 직접 넣음(보내기 시작 표식까지)
-  const put = (C, b) => C.store.m.set(K.outbox, JSON.stringify(C.t.peekOutbox().concat([{ ...ox("post", idA, { cf: C.S.runCf, me: C.S.me.id, sv: SV1, body: b }), att: true }])));
+  const put = (C, b) => C.store.m.set(K.outbox, JSON.stringify(C.t.peekOutbox().concat([{ ...ox("post", idA, { cf: C.S.cid, me: C.S.me.id, sv: SV1, body: b }), att: true }])));
   const longB = "B가   쓴\n\n글 " + "긴 내용 ".repeat(300);
   put(B, longB);
   await B.ho.sync();
   const f = B.t.readFailed2();
-  assert.deepEqual([f.length, f[0].op, f[0].id, f[0].body, f[0].msg], [1, "post", idA, longB, "글 번호가 겹칩니다"]);
+  assert.deepEqual([f.length, f[0].op, f[0].id, f[0].body, f[0].msg], [1, "post", idA, longB, "글 번호가 겹칩니다 — 다시 써 주세요"]);
   assert.equal(B.t.peekOutbox().length, 0);
   assert.ok(B.log.notify.includes(REJECTED));
   assert.equal(hoRows(s).length, 1);
@@ -915,8 +1116,8 @@ test("서버가 받지 않은 글(겹친 번호) — 못 보낸 글로, 가득 �
   put(C, "C가 쓴 글");
   await C.ho.sync();
   const cx = C.t.peekOutbox();
-  assert.deepEqual([cx.length, cx[0].tries, cx[0].msg], [1, 1, "글 번호가 겹칩니다"]);
-  assert.deepEqual(C.t.readFailed2(), old);
+  assert.deepEqual([cx.length, cx[0].tries, cx[0].msg], [1, 1, "글 번호가 겹칩니다 — 다시 써 주세요"]);
+  assert.deepEqual(C.t.readFailed2(), old.map(e => ({ ...e, cid: C.S.cid })));
   assert.ok(C.log.notify.includes(REJECTED));
   // 사용자가 하나 버리면 다음 보내기 때 옮겨 적음
   assert.equal(await C.t.dropFailed(old[0].id, 1), true);
@@ -941,7 +1142,8 @@ test("서버가 받지 않은 글(겹친 번호) — 못 보낸 글로, 가득 �
   B.store.failSet = new Set([K.outbox]);
   await B.ho.sync();
   B.store.failSet = null;
-  assert.deepEqual(B.t.readFailed2(), [fifty[0]]);
+  // 연결 번호 없는 옛 기록은 동기화마다 지금 연결 것으로 적힘(결정 12 — 옛 기록 정리를 동기화마다 다시 함)
+  assert.deepEqual(B.t.readFailed2(), [{ ...fifty[0], cid: B.S.cid }]);
   assert.equal(B.t.peekOutbox().length, 1);
   // 못 보낸 글 목록이 깨졌으면 덮어쓰지 않고 남김
   B.store.m.set(K.failed2, "[깨짐");
@@ -1072,7 +1274,9 @@ test("삭제 — 없는 글은 조용히 지움, 남의 글은 못 보낸 글로
   await B.flush();
   const bf = B.t.readFailed2();
   assert.equal(bf.length, 1);
-  assert.deepEqual([bf[0].op, bf[0].msg, bf[0].snip], ["withdraw", "작성자만 취소할 수 있습니다", P.cut(body.replace(/\s+/g, " ").trim(), 40)]);
+  // 확인·삭제 기록에는 남의 글 본문을 남기지 않음(설계 표 26)
+  assert.deepEqual([bf[0].op, bf[0].msg, bf[0].snip, bf[0].cid], ["withdraw", "작성자만 취소할 수 있습니다", "", B.S.cid]);
+  assert.equal(JSON.stringify(B.store.json(K.failed2)).includes("김사감이 쓴 글"), false);
   assert.ok(B.log.notify.includes(REJECTED));
   assert.equal(B.ops().filter(o => o === "withdraw").length, 1);
   assert.equal(hoRows(s)[0][8], "정상");
@@ -1145,7 +1349,7 @@ test("코드 틀림·중지된 사감 — 받은 목록·이름을 지워 글을
   const s = boot();
   const A = makeClient(s);
   await A.connect("ABCD-EFGH-JKLM");
-  assert.equal(A.S.authBlocked, A.S.runCf);
+  assert.equal(A.S.authBlocked, A.S.cid);
   assert.equal(A.S.lastErr, "개인 코드를 확인하세요");
   assert.equal(A.t.statusText(), "개인 코드를 확인하세요 — 설정에서 코드를 다시 적어 주세요");
   assert.equal(A.store.m.has(K.cache), false);
@@ -1155,13 +1359,21 @@ test("코드 틀림·중지된 사감 — 받은 목록·이름을 지워 글을
   await A.tick(LIM.interval);
   assert.deepEqual([...new Set(A.ops())], ["list"]);
   assert.equal(await A.t.testConnection(), "개인 코드를 확인하세요 — 코드가 틀렸거나 중지된 사감입니다");
-  // 코드를 고치면(연결이 바뀌어도) 쓰던 글이 남아 있어 올릴 수 있음
+  // 코드를 고치면 새 연결 번호 — 앞 연결에서 쓰던 글은 본문을 숨기고 버리기만(결정 12)
+  const cid0 = A.S.cid;
   assert.equal(A.t.saveCfg({ url: URL1, code: s.staff[0].code }), "저장했습니다");
   await A.flush();
+  assert.notEqual(A.S.cid, cid0);
   assert.equal(A.S.authBlocked, "");
-  assert.deepEqual(A.S.me, { id: s.staff[0].id, name: "김사감" });
+  assert.deepEqual(A.S.me, { id: s.staff[0].id, name: "김사감", team: "사감" });
+  A.answers.push(false);
   assert.equal(await A.t.openCompose(), "");
-  assert.equal(A.t.S.draft.body, "틀린 코드일 때 쓴 글");
+  assert.equal(A.log.confirm.at(-1), "다른 개인 코드로 쓰던 글이 있습니다(내용은 숨김 — 그 코드로 돌아오면 보입니다). 버리고 새로 쓸까요?");
+  assert.equal(A.t.S.draft, null);
+  assert.deepEqual([A.store.json(K.draft).body, A.store.json(K.draft).cid], ["틀린 코드일 때 쓴 글", cid0]);
+  assert.equal(await A.t.openCompose(), "");
+  assert.deepEqual([A.t.S.draft.body, A.t.S.draft.cid, A.store.json(K.draft).cid], ["", A.S.cid, A.S.cid]);
+  A.t.editDraft({ body: "고친 코드로 쓴 글", scope: "전체" });
   assert.equal(await A.t.submitPost(), "");
   await A.flush();
   assert.equal(hoRows(s).length, 1);
@@ -1175,7 +1387,7 @@ test("코드 틀림·중지된 사감 — 받은 목록·이름을 지워 글을
   const st = s.staff[1];
   s.sheet("사감").put(3, [st.id, st.name, st.code, "중지", st.made]);
   await B.tick(LIM.interval);
-  assert.equal(B.S.authBlocked, B.S.runCf);
+  assert.equal(B.S.authBlocked, B.S.cid);
   assert.deepEqual([B.S.me, B.S.cache, B.store.m.has(K.cache)], [null, null, false]);
   assert.deepEqual(B.t.view(), []);
   assert.equal(await B.t.openCompose(), "");
@@ -1235,6 +1447,7 @@ test("보낼 곳 묶기 — 다른 서버·다른 사감용 새 항목은 보내
   assert.deepEqual([e.id, e.msg], [ido, OTHER_BIND]);
   assert.equal(await B.t.openCompose({ body: e.body, place: e.place, from: { id: e.id, at: e.at } }), "");
   const nid = B.t.S.draft.id;
+  B.t.editDraft({ scope: "전체" });
   assert.equal(await B.t.submitPost(), "");
   await B.flush();
   const row = hoRows(s).find(r => r[0] === nid);
@@ -1245,7 +1458,7 @@ test("보낼 곳 묶기 — 다른 서버·다른 사감용 새 항목은 보내
 
 test("옛 판(v1) 보낼 항목 — 자동으로 보내지 않고 못 보낸 글로 한 번 옮김, 깨진 것은 따로 보관, 끊겨도 한 번만, 옛 공유 표시는 지움(결정 11)", async () => {
   const s = boot();
-  const code = s.staff[0].code, me = s.staff[0].id, cf = P.cfOf(URL1, raw(code));
+  const code = s.staff[0].code, me = s.staff[0].id, cf = OTHER_CF;
   const MOVED = n => `예전 판에서 보내지 못한 것 ${n}건을 '못 보낸 글'로 옮겼습니다 — 업무 공유에서 확인하세요`;
   const v1 = [
     ox("post", "fa000001", { cf: OTHER_CF, me, body: "옛 글 본문\n둘째 줄" }),
@@ -1265,12 +1478,12 @@ test("옛 판(v1) 보낼 항목 — 자동으로 보내지 않고 못 보낸 글
   assert.equal(st.m.has(K.shared), false);
   assert.equal(A.t.peekOutbox().length, 0);
   const f = A.t.readFailed2();
-  assert.deepEqual(f.map(e => [e.op, e.id, e.oid, e.sv, e.sid]), [
-    ["post", "fa000001", "v1:p:fa000001", "", me],
-    ["ack", "fa000002", "v1:a:fa000002:done", "", ""],
-    ["withdraw", "fa000003", "v1:w:fa000003", "", "S99"]]);
+  assert.deepEqual(f.map(e => [e.op, e.id, e.oid, e.sv, e.sid, e.cid]), [
+    ["post", "fa000001", "v1:p:fa000001", "", me, A.S.cid],
+    ["ack", "fa000002", "v1:a:fa000002:done", "", "", A.S.cid],
+    ["withdraw", "fa000003", "v1:w:fa000003", "", "S99", A.S.cid]]);
   assert.ok(f.every(P.validFail));
-  assert.deepEqual([f[0].body, f[0].place, f[0].msg], ["옛 글 본문\n둘째 줄", "", "예전 판에서 보내지 못한 글입니다 — 다시 쓰거나 버려 주세요"]);
+  assert.deepEqual([f[0].body, f[0].place, f[0].msg], ["옛 글 본문\n둘째 줄", "", "예전 판에서 보내지 못한 글입니다 — 받는 사람을 골라 다시 쓰거나 버려 주세요"]);
   assert.deepEqual([f[1].kind, f[1].msg], ["done", "예전 판에서 보내지 못한 것입니다 — 목록에서 다시 누르거나 버려 주세요"]);
   // 모양을 모르는 것은 버리지 않고 깨진 항목 보관으로
   assert.deepEqual(st.json(K.bad).map(b => b.raw), [JSON.stringify({ junk: 1 })]);
@@ -1287,18 +1500,19 @@ test("옛 판(v1) 보낼 항목 — 자동으로 보내지 않고 못 보낸 글
   assert.equal(await A.t.openCompose({ body: f[0].body, place: f[0].place, from: { id: f[0].id, at: f[0].at } }), "");
   const nid = A.S.draft.id;
   assert.notEqual(nid, f[0].id);
+  A.t.editDraft({ scope: "전체" });
   assert.equal(await A.t.submitPost(), "");
   await A.flush();
   assert.deepEqual(hoRows(s).map(r => [r[0], r[7]]), [[nid, "옛 글 본문\n둘째 줄"]]);
   assert.deepEqual(A.t.readFailed2().map(e => e.id), ["fa000002", "fa000003"]);
 
-  // 옛 판 탭이 그 뒤에 옛 열쇠에 또 써도 — 알림을 받으면 다시 옮김(보내지 않음), 받아 둔 목록에 있는 글이면 앞 40자 표시
+  // 옛 판 탭이 그 뒤에 옛 열쇠에 또 써도 — 알림을 받으면 다시 옮김(보내지 않음), 확인·삭제 기록에는 글 본문을 남기지 않음(설계 표 26)
   st.set(K.outbox1, JSON.stringify([ox("ack", nid, { cf, me, kind: "ack" })]));
   A.fire(K.outbox1);
   await A.flush();
   assert.equal(st.m.has(K.outbox1), false);
   const late = A.t.readFailed2().find(e => e.oid === "v1:a:" + nid + ":ack");
-  assert.equal(late.snip, "옛 글 본문 둘째 줄");
+  assert.equal(late.snip, "");
   assert.equal(A.ops().includes("ack"), false);
   assert.deepEqual(A.log.notify.filter(m => m.startsWith("예전 판")), [MOVED(3), MOVED(1)]);
 
@@ -1351,7 +1565,7 @@ test("[다시 쓰기] 원문은 고친 글이 서버에 닿은 뒤에만 지움 
   const rewrite = async (e, body) => {
     assert.equal(await A.t.openCompose({ body: e.body, place: e.place, from: { id: e.id, at: e.at } }), "");
     const nid = A.S.draft.id;
-    A.t.editDraft({ body });
+    A.t.editDraft({ body, scope: "전체" });
     assert.equal(await A.t.submitPost(), "");
     await A.flush();
     return nid;
@@ -1398,7 +1612,7 @@ test("[다시 쓰기] 원문은 고친 글이 서버에 닿은 뒤에만 지움 
   const o3 = fail("three");
   A.store.m.set(K.failed2, JSON.stringify([o3]));
   const n3 = id20("pend3");
-  const x3 = { ...ox("post", n3, { cf: A.S.runCf, me, sv: SV1, body: "고친 글 셋" }), from: { id: o3.id, at: o3.at } };
+  const x3 = { ...ox("post", n3, { cf: A.S.cid, me, sv: SV1, body: "고친 글 셋" }), from: { id: o3.id, at: o3.at } };
   A.store.m.set(K.outbox, JSON.stringify([x3]));
   await A.t.loadBox();
   A.t.renderInbox();
@@ -1461,16 +1675,31 @@ test("응답이 막 닿은 순간에 끄면 — 그 응답도 반영하지 않�
   assert.equal(A.t.peekOutbox().length, 1);
 });
 
-test("이상한 응답은 받지 않음·다시 켜면 받아 둔 목록으로 시작", async () => {
+test("이상한 응답은 받지 않음·판이 다르면 띠만·다시 켜면 받아 둔 목록으로 시작", async () => {
   const s = boot();
   const A = makeClient(s);
-  const me = { id: s.staff[0].id, name: "김사감" };
+  const me = { id: s.staff[0].id, name: "김사감", team: "사감" };
+  const j3 = o => JSON.stringify({ proto: 3, ...o });
   const cases = [
     { status: 200, text: "<html>로그인</html>" },
-    { status: 500, text: JSON.stringify({ ok: true, me, items: [] }) },
-    { status: 200, text: JSON.stringify({ ok: true, items: [] }) },
-    { status: 200, text: JSON.stringify({ ok: true, me }) },
-    { status: 200, text: JSON.stringify({ ok: true, me: { id: me.id, name: "가".repeat(41) }, items: [] }) }
+    { status: 500, text: j3({ ok: true, me, items: [], team: [], phrases: [] }) },
+    { status: 200, text: j3({ ok: true, items: [], team: [], phrases: [] }) },
+    { status: 200, text: j3({ ok: true, me }) },
+    // 판 3 목록 응답에는 팀 명단·자주 쓰는 문장 칸이 꼭 있어야 함
+    { status: 200, text: j3({ ok: true, me, items: [], phrases: [] }) },
+    { status: 200, text: j3({ ok: true, me, items: [], team: [] }) },
+    { status: 200, text: j3({ ok: true, me: { id: me.id, name: "가".repeat(41) }, items: [], team: [], phrases: [] }) },
+    // 글·팀 명단의 칸이 하나라도 빠지거나 틀리면 그 응답 전체를 받지 않음(볼 수 있는 범위·미조치 판단 — 감사 지적)
+    { status: 200, text: j3({ ok: true, me, items: [{ junk: 1 }], team: [], phrases: [] }) },
+    ...["bad", "urgent", "need", "scope", "to", "adds", "acks", "done"].map(k => {
+      const it = { id: "miss0001", at: stamp(NOW), date: "2026-11-25", time: "10:00", place: "", sid: "S99", name: "이", body: "b", v: 3, bad: false, scope: "사감",
+        urgent: false, need: true, to: [{ id: me.id, name: me.name, on: true }], adds: [], acks: [], done: null };
+      delete it[k];
+      return { status: 200, text: j3({ ok: true, me, items: [it], team: [], phrases: [] }) };
+    }),
+    { status: 200, text: j3({ ok: true, me, items: [{ id: "miss0002", at: stamp(NOW), date: "2026-11-25", time: "10:00", place: "", sid: "S99", name: "이", body: "b", v: 3, bad: false,
+      scope: "사감", urgent: false, need: true, to: [{ id: "X1", name: "틀린 ID", on: true }], adds: [], acks: [], done: null }], team: [], phrases: [] }) },
+    { status: 200, text: j3({ ok: true, me, items: [], team: [{ id: "S99", name: "" }], phrases: [] }) }
   ];
   A.net.raw = () => cases[0];
   await A.connect(s.staff[0].code);
@@ -1481,16 +1710,30 @@ test("이상한 응답은 받지 않음·다시 켜면 받아 둔 목록으로 �
     assert.equal(A.S.me, null);
     assert.equal(A.store.m.has(K.cache), false);
   }
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ ok: false, error: "server" }) });
+  A.net.raw = () => ({ status: 200, text: j3({ ok: false, error: "server" }) });
   await A.ho.sync();
   assert.equal(A.S.lastErr, "서버 오류");
-  const xss = '<img src=x onerror="alert(1)"> \'따옴표\'';
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ ok: true, me, items: [{ junk: 1 }, { id: "xss00001", at: stamp(NOW), date: "2026-11-25", time: "10:00", place: "", sid: "S99", name: "<b>이</b>", body: xss, acks: [] }] }) });
+  // 점검 중 — 서버 문구 그대로, 받아 둔 것은 그대로
+  A.net.raw = () => ({ status: 200, text: j3({ ok: false, error: "maint", message: "점검 중입니다 — 잠시 뒤 다시 됩니다" }) });
   await A.ho.sync();
-  assert.equal(A.S.lastErr, "");
+  assert.deepEqual([A.S.lastErr, A.S.protoBad], ["점검 중입니다 — 잠시 뒤 다시 됩니다", false]);
+  // 판이 다른 서버(옛 서버·새 서버) — "앱을 새로 고쳐 주세요" 띠, 받아 둔 것·보낼 것은 그대로
+  for (const text of [JSON.stringify({ ok: true, me, items: [] }), JSON.stringify({ proto: 2, ok: false, error: "bad", message: "옛 판 거절" }), JSON.stringify({ proto: 4, ok: true, me, items: [], team: [], phrases: [] })]) {
+    A.net.raw = () => ({ status: 200, text });
+    await A.ho.sync();
+    assert.deepEqual([A.S.lastErr, A.S.protoBad, A.S.me], ["앱을 새로 고쳐 주세요 — 서버 판이 바뀌었습니다(보낼 글은 그대로 남아 있습니다)", true, null], text);
+  }
+  const xss = '<img src=x onerror="alert(1)"> \'따옴표\'';
+  const item = { id: "xss00001", at: stamp(NOW), date: "2026-11-25", time: "10:00", place: "", sid: "S99", name: "<b>이</b>", body: xss, v: 3, bad: false, scope: "전체",
+    urgent: false, need: false, to: [{ id: me.id, name: me.name, on: true }], adds: [], acks: [], done: null };
+  A.net.raw = () => ({ status: 200, text: j3({ ok: true, me, items: [item], team: [{ id: "S99", name: "<i>팀</i>", team: "교사" }], phrases: [{ cat: "<b>", text: "<script>x</script>" }] }) });
+  await A.ho.sync();
+  assert.deepEqual([A.S.lastErr, A.S.protoBad], ["", false]);
   assert.deepEqual(A.S.cache.items.map(x => [x.id, x.body, x.name]), [["xss00001", xss, "<b>이</b>"]]);
+  assert.deepEqual([A.S.cache.team, A.S.cache.phrases], [[{ id: "S99", name: "<i>팀</i>", team: "교사" }], [{ cat: "<b>", text: "<script>x</script>" }]]);
 
   A.net.raw = null;
+  await A.ho.sync();
   const id = await A.post("다시 켜기 시험");
   const at = A.S.lastOk;
   const A2 = makeClient(s, { store: A.store });
@@ -1499,10 +1742,12 @@ test("이상한 응답은 받지 않음·다시 켜면 받아 둔 목록으로 �
   await A2.flush();
   assert.deepEqual(A2.S.me, me);
   assert.deepEqual(A2.t.view().map(x => x.id), [id]);
+  assert.deepEqual(A2.S.cache.team.map(x => x.id), s.staff.map(x => x.id));
   assert.equal(A2.t.statusText(), `마지막 받음 ${P.kstStamp(at).slice(11, 16)} — 연결 안 됨`);
 
+  // 다른 연결 번호의 받아 둔 목록은 쓰지 않음
   const other = JSON.parse(A.store.m.get(K.cache));
-  other.cf = OTHER_CF;
+  other.cid = OTHER_CF;
   const A3 = makeClient(s, { store: memStore({ [K.cfg]: A.store.m.get(K.cfg), [K.cache]: JSON.stringify(other) }) });
   A3.net.down = true;
   A3.ho.start();
@@ -1559,8 +1804,12 @@ test("두 탭 — 보낼 목록·못 보낸 글은 언제나 handover-outbox 잠
   await T1.connect(s.staff[0].code);
   T2.ho.start();
   await T2.flush();
-  await T1.post("먼저 올린 글");
+  // 다른 사감이 모두에게 올린 조치 필요 글 — 두 탭(같은 사감)이 받는 사람으로 확인·조치 완료
+  const B = makeClient(s);
+  await B.connect(s.staff[1].code);
+  await B.post("먼저 올린 글", { need: true });
   const known = hoRows(s)[0][0];
+  await T1.ho.sync();
   // 잠금 밖에서 보낼 목록·못 보낸 글을 쓰면 기록
   const outside = [];
   const set0 = st.set, rm0 = st.remove;
@@ -1569,7 +1818,7 @@ test("두 탭 — 보낼 목록·못 보낸 글은 언제나 handover-outbox 잠
   st.remove = k => { guard(k); rm0(k); };
   T1.net.down = T2.net.down = true;
   assert.equal(await T1.t.openCompose(), "");
-  T1.t.editDraft({ body: "탭1 글" });
+  T1.t.editDraft({ body: "탭1 글", scope: "전체" });
   // 탭1이 쓰는 동안 탭2는 글 쓰기를 열지 못함(같은 초안 열쇠를 덮지 않음) — 새 글도 [다시 쓰기]도
   assert.equal(await T2.t.openCompose(), COMPOSE_BUSY);
   assert.equal(await T2.t.openCompose({ body: "탭2 글", place: "" }), COMPOSE_BUSY);
@@ -1580,6 +1829,7 @@ test("두 탭 — 보낼 목록·못 보낸 글은 언제나 handover-outbox 잠
   await T1.flush();
   // 탭1이 올린 뒤에는 탭2가 열 수 있음
   assert.equal(await T2.t.openCompose({ body: "탭2 글", place: "" }), "");
+  T2.t.editDraft({ scope: "전체" });
   assert.equal(await T2.t.submitPost(), "");
   // 다른 메모로 같은 조치 완료를 다시 누르면 앞의 것을 덮지 않고 알림
   assert.equal(await T1.t.ack(known, "done", "다른 메모"), "앞서 누른 조치 완료(다른 메모)가 아직 보내지는 중입니다 — 보내진 뒤 다시 누르세요");
@@ -1601,19 +1851,26 @@ test("두 탭 — 보낼 목록·못 보낸 글은 언제나 handover-outbox 잠
   T1.net.down = T2.net.down = true;
   await T1.flush();
   assert.equal(await T1.t.openCompose(), "");
-  T1.t.editDraft({ body: "같은 초안" });
+  T1.t.editDraft({ body: "같은 초안", scope: "전체" });
   const same = T1.t.S.draft.id;
   assert.equal(await T1.t.submitPost(), "");
   await T1.flush();
   assert.equal(await T1.t.openCompose(), "");
   T1.t.S.draft.id = same;
-  T1.t.editDraft({ body: "같은 초안" });
+  T1.t.editDraft({ body: "같은 초안", scope: "전체" });
   assert.equal(await T1.t.submitPost(), "");
   assert.equal(JSON.parse(st.m.get(K.outbox)).filter(x => x.oid === "p:" + same).length, 1);
   await T1.flush();
+  // 본문이 같아도 받는 사람·조치 필요가 다르면 다른 글
   assert.equal(await T1.t.openCompose(), "");
   T1.t.S.draft.id = same;
-  T1.t.editDraft({ body: "다른 내용" });
+  T1.t.editDraft({ body: "같은 초안", scope: "전체", need: true });
+  assert.equal(await T1.t.submitPost(), "같은 글이 다른 창에서 먼저 올라갔습니다 — 지금 내용을 새 글로 올리려면 다시 누르세요");
+  T1.t.cancelCompose();
+  await T1.flush();
+  assert.equal(await T1.t.openCompose(), "");
+  T1.t.S.draft.id = same;
+  T1.t.editDraft({ body: "다른 내용", scope: "전체" });
   assert.equal(await T1.t.submitPost(), "같은 글이 다른 창에서 먼저 올라갔습니다 — 지금 내용을 새 글로 올리려면 다시 누르세요");
   const nid = T1.t.S.draft.id;
   assert.notEqual(nid, same);
@@ -1632,7 +1889,7 @@ test("두 탭 — 보낼 목록·못 보낸 글은 언제나 handover-outbox 잠
   T1.net.down = true;
   await T1.flush();
   assert.equal(await T1.t.openCompose(), "");
-  T1.t.editDraft({ body: "덮인 글" });
+  T1.t.editDraft({ body: "덮인 글", scope: "전체" });
   const did = T1.t.S.draft.id;
   const set1 = st.set, get1 = st.get;
   let pend = null;
@@ -1661,7 +1918,7 @@ test("저장소 읽기 실패 — 처음부터면 꺼진 것으로, 켜진 중�
   assert.deepEqual([c1.S.on, c1.net.calls.length], [false, 0]);
 
   assert.equal(await A.t.openCompose(), "");
-  A.t.editDraft({ body: "읽기 실패 시험" });
+  A.t.editDraft({ body: "읽기 실패 시험", scope: "전체" });
   assert.equal(await A.t.submitPost(), SAVE_FAIL);
   assert.deepEqual(A.log.alert, [READ_FAIL]);
   assert.equal(await A.t.submitPost(), SAVE_FAIL);
@@ -1734,10 +1991,14 @@ test("저장 공간이 모자라면 받아 둔 목록을 비워 보낼 목록을
   const id = await A.post("공간 부족 때 글");
   assert.equal(A.store.m.has(K.cache), false);
   assert.deepEqual(A.t.peekOutbox().map(x => x.id), [id]);
+  // 화면의 목록·팀 명단은 남아 끊긴 채로도 다음 글을 씀(받는 사람 계산에 명단이 필요)
+  assert.deepEqual(A.S.cache.team.map(x => x.id), [s.staff[0].id, s.staff[1].id]);
+  const id2 = await A.post("공간 부족 때 둘째 글");
+  assert.deepEqual(A.t.peekOutbox().map(x => x.id), [id, id2]);
   A.store.set = set0;
   A.net.down = false;
   await A.ho.sync();
-  assert.equal(hoRows(s).length, 1);
+  assert.equal(hoRows(s).length, 2);
   assert.equal(A.t.peekOutbox().length, 0);
   assert.equal(A.store.m.has(K.cache), true);
 });
@@ -1911,7 +2172,7 @@ test("공용 파일 — 서버 문구·이상한 받은 파일·저장 실패, �
   await A.flush();
   const it = t.S.F.items[0];
   const me = { id: s.staff[0].id, name: "김사감" };
-  const resp = o => () => ({ status: 200, text: JSON.stringify(o) });
+  const resp = o => () => ({ status: 200, text: JSON.stringify({ proto: 3, ...o }) });
   const okGet = { ok: true, me, name: "서식.hwp", size: 3, b64: Buffer.from("abc").toString("base64") };
   A.net.raw = resp({ ok: false, error: "busy", message: "지금 파일을 주고받는 사람이 많습니다 — 잠시 뒤 다시 누르세요" });
   assert.equal(await t.doDownload(it.id), "지금 파일을 주고받는 사람이 많습니다 — 잠시 뒤 다시 누르세요");
@@ -1993,7 +2254,7 @@ test("공용 파일 — 서버 문구·이상한 받은 파일·저장 실패, �
   A.net.gate.resolve();
   A.net.gate = null;
   assert.equal(await up, "");
-  assert.deepEqual([t.S.me, t.S.F.att, t.S.F.items, t.S.F.loaded, A.S.authBlocked === A.S.runCf], [null, null, [], false, true]);
+  assert.deepEqual([t.S.me, t.S.F.att, t.S.F.items, t.S.F.loaded, A.S.authBlocked === A.S.cid], [null, null, [], false, true]);
   // 목록 받기 중 코드가 막혀도 같음
   s.sheet("사감").put(2, [x.id, x.name, x.code, "사용", x.made]);
   await A.ho.sync();
@@ -2037,10 +2298,10 @@ test("공용 파일 목록 — 100개씩 [더 보기], 옛 분류, 늦게 온 �
   assert.deepEqual([t.S.F.cat, t.S.F.items.map(i => i.name)], ["옛 분류", ["옛 파일.pdf"]]);
   // 이상한 항목·분류는 빼고 보여 줌
   const me = { id: s.staff[0].id, name: "김사감" };
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ ok: true, me, cats: ["양식", "", 5, "양식"], oldCats: ["양식", "옛것"], next: "bad page!", items: [{ id: "drv00000001XyZ", name: "가.pdf", cat: "양식", size: 3, by: "김", at: "" }, { id: "x" }, null] }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: true, me, cats: ["양식", "", 5, "양식"], oldCats: ["양식", "옛것"], next: "bad page!", items: [{ id: "drv00000001XyZ", name: "가.pdf", cat: "양식", size: 3, by: "김", at: "" }, { id: "x" }, null] }) });
   await t.filesLoad(false);
   assert.deepEqual([t.S.F.cats, t.S.F.old, t.S.F.next, t.S.F.items.map(i => i.name)], [["양식"], ["옛것"], "", ["가.pdf"]]);
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ ok: true, me, cats: [] }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: true, me, cats: [] }) });
   await t.filesLoad(false);
   assert.equal(t.S.F.msg, "서버 응답이 이상합니다");
   A.net.raw = null;
@@ -2049,7 +2310,7 @@ test("공용 파일 목록 — 100개씩 [더 보기], 옛 분류, 늦게 온 �
   assert.equal(t.S.F.msg, "연결 안 됨");
 });
 
-test("화면 — 업무 공유 단추·알림 창·탭, 쓰는 글은 다시 그려도 같은 칸, 보내는 중 글은 맨 위(나중 것이 위), 못 보낸 글 단추, 파일 탭", async () => {
+test("화면 — 업무 공유 단추·알림 창·전체 화면 보드(머리줄·거르기·팀원 판·카드), 쓰는 글은 다시 그려도 같은 칸, 보내는 중 글은 맨 위, 못 보낸 글, 파일 탭", async () => {
   const s = boot();
   const fid = s.props.get("fileFolder");
   for (let i = 0; i < 101; i++) s.drive.addFile({ parents: [fid], size: 5, name: `f${i}.pdf`, appProperties: { hoId: "h" + i, cat: "양식", by: "S02" } });
@@ -2074,21 +2335,38 @@ test("화면 — 업무 공유 단추·알림 창·탭, 쓰는 글은 다시 그
   assert.equal(doc.text("ho-pop-text"), "확인 안 한 글 1건");
   doc.buttons(pop, "나중에")[0].click();
   assert.equal(pop.classList.contains("show"), false);
-  // 창 열기 — 글 탭
+  // 보드 열기 — 전체 화면, 머리줄(나·소속·받은 시각), 거르기 줄(전체 켜짐·나에게 수), 파일 쪽은 숨김
   hb.click();
   await A.flush();
   const ov = doc.getElementById("ho-inbox");
   assert.ok(ov.classList.contains("show"));
-  assert.deepEqual([doc.text("ho-tab-post"), doc.text("ho-tab-file")], ["📝 글", "📁 공용 파일"]);
-  assert.equal(doc.getElementById("ho-tab-post").className, "ho-tab on");
+  assert.equal(ov.className.split(" ").includes("ho-full"), true);
+  assert.equal(doc.text("ho-who"), "김사감 · 사감");
+  assert.match(doc.text("ho-stat"), /^받음 \d{2}:\d{2}$/);
+  assert.equal(doc.text("ho-band"), "");
+  assert.deepEqual(["ho-f-all", "ho-f-me", "ho-f-open", "ho-tab-file"].map(doc.text), ["전체", "나에게 1", "미조치", "📁 공용 파일"]);
+  assert.deepEqual(["ho-f-all", "ho-f-me", "ho-tab-file"].map(id => doc.getElementById(id).className), ["ho-fbtn on", "ho-fbtn", "ho-fbtn"]);
   assert.equal(doc.getElementById("ho-file-pane").style.display, "none");
+  assert.equal(doc.getElementById("ho-c-open").style.display, "");
+  // 팀원 판 — 소속 줄, 나는 (나), 나에게 보낸 확인 안 한 수
+  const team = doc.getElementById("ho-team");
+  assert.deepEqual(doc.byClass(team, "ho-trow").map(r => r.textContent), ["사감김사감(나)이사감1"]);
+  // 카드 — 작성자 → 받는 곳 · 날짜, 확인 현황
   const inBody = doc.getElementById("ho-in-body");
+  const c0 = doc.byClass(inBody, "ho-card")[0];
+  assert.match(doc.byClass(c0, "ho-from")[0].textContent, /^이사감 → 전체 1명 · \d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.equal(doc.byClass(c0, "ho-acks")[0].textContent, "확인 0/1 · 대기 1");
+  assert.equal(c0.className, "ho-card unread");
   doc.buttons(inBody, "확인했어요")[0].click();
   await A.flush();
   assert.equal(doc.getElementById("ho-badge").className, "ho-badge");
-  // 글 쓰기 — 입력은 초안으로, 다시 그려도 같은 칸
-  doc.buttons(ov, "✏️ 글 쓰기")[0].click();
+  assert.equal(doc.text("ho-f-me"), "나에게");
+  assert.equal(doc.byClass(doc.byClass(doc.getElementById("ho-in-body"), "ho-card")[0], "ho-acks")[0].textContent, "확인 1/1");
+  // 글 쓰기 — 쓰는 동안은 목록 대신 쓰기 칸(떠 있는 단추·찾기 칸은 숨김), 입력은 초안으로, 다시 그려도 같은 칸
+  doc.getElementById("ho-c-open").click();
   await A.flush();
+  assert.deepEqual([doc.getElementById("ho-in-body").style.display, doc.getElementById("ho-c-open").style.display, doc.getElementById("ho-q").style.display], ["none", "none", "none"]);
+  assert.equal(doc.getElementById("ho-f-all").className, "ho-fbtn");
   const ta = doc.getElementById("ho-c-text");
   ta.value = "쓰는 중인 글";
   ta.fire("input");
@@ -2096,18 +2374,30 @@ test("화면 — 업무 공유 단추·알림 창·탭, 쓰는 글은 다시 그
   await A.ho.sync();
   A.t.renderInbox();
   assert.equal(doc.getElementById("ho-c-text"), ta);
+  // 받는 사람 — 고르기 전에는 안내 줄과 꺼진 단추, 고르면 몇 명에게 가는지
+  assert.deepEqual([doc.text("ho-c-note"), doc.getElementById("ho-c-send").disabled], ["받는 사람을 고르세요", true]);
+  // 직접 고르기 — 아직 아무도 안 고름, 묶음(교사)에 다른 팀원이 없음
+  doc.getElementById("ho-c-s-직접").click();
+  assert.deepEqual([doc.text("ho-c-note"), doc.getElementById("ho-c-send").disabled, doc.byClass(doc.getElementById("ho-c-to"), "ho-pc").map(c => c.textContent)], ["받는 사람을 골라 주세요", true, ["이사감"]]);
+  assert.equal(await A.t.submitPost(), "받는 사람을 골라 주세요");
+  doc.getElementById("ho-c-s-교사").click();
+  assert.deepEqual([doc.text("ho-c-note"), doc.getElementById("ho-c-send").disabled], ["받는 사람이 없습니다 — 다시 골라 주세요", true]);
+  doc.getElementById("ho-c-s-전체").click();
+  await A.flush();
+  assert.deepEqual([doc.text("ho-c-note"), doc.text("ho-c-send"), doc.getElementById("ho-c-send").disabled], ["팀원 모두(1명)가 봅니다. 1명에게 확인을 요청합니다.", "1명에게 올리기", false]);
+  assert.equal(doc.getElementById("ho-c-text"), ta);
   // 보내는 중 글 두 개 — 나중에 넣은 것이 위, 다른 사람 글보다 위
   A.net.down = true;
   doc.getElementById("ho-c-send").click();
   await A.flush();
   assert.equal(doc.getElementById("ho-c-text"), null);
-  assert.ok(doc.getElementById("ho-c-open"));
+  assert.deepEqual([doc.getElementById("ho-in-body").style.display, doc.getElementById("ho-c-open").style.display], ["", ""]);
   await A.post("둘째 글");
   const cards = () => doc.byClass(doc.getElementById("ho-in-body"), "ho-card").map(c => doc.byClass(c, "ho-body")[0].textContent);
   assert.deepEqual(cards(), ["둘째 글", "쓰는 중인 글", "이사감이 먼저 쓴 글"]);
   assert.match(doc.byClass(doc.getElementById("ho-in-body"), "ho-card")[0].textContent, /보내는 중/);
-  // 못 보낸 글 — [다시 쓰기]는 쓰기 칸을 채우고, [버리기]는 묻고 지움, 옛 기록은 [지우기]만
-  A.store.m.set(K.failed2, JSON.stringify([{ op: "post", id: id20("fail"), body: "못 보낸 원문", place: "태하관", msg: "날짜는 14일 전부터 내일까지만 됩니다", at: 5 }]));
+  // 못 보낸 글 — [다시 쓰기]는 쓰기 칸을 채우고(쓰는 동안 목록은 숨김), [버리기]는 묻고 지움, 옛 기록은 [지우기]만
+  A.store.m.set(K.failed2, JSON.stringify([{ op: "post", id: id20("fail"), body: "못 보낸 원문", place: "태하관", urgent: true, need: false, msg: "날짜는 14일 전부터 내일까지만 됩니다", at: 5, cid: A.S.cid }]));
   A.store.m.set(K.failed, JSON.stringify([{ op: "post", id: "old00001", kind: "", snip: "예전 글", msg: "m", at: 1 }]));
   A.t.renderInbox();
   const ib = doc.getElementById("ho-in-body");
@@ -2118,6 +2408,11 @@ test("화면 — 업무 공유 단추·알림 창·탭, 쓰는 글은 다시 그
   await A.flush();
   assert.equal(doc.getElementById("ho-c-text").value, "못 보낸 원문");
   assert.equal(doc.getElementById("ho-c-place").value, "태하관");
+  assert.deepEqual([A.S.draft.urgent, A.S.draft.scope, doc.text("ho-c-urg")], [true, "", "✔ 긴급"]);
+  assert.equal(doc.getElementById("ho-in-body").style.display, "none");
+  A.answers.push(true);
+  assert.equal(A.t.cancelCompose(), "");
+  await A.flush();
   A.answers.push(true);
   doc.buttons(doc.getElementById("ho-in-body"), "버리기")[0].click();
   await A.flush();
@@ -2127,11 +2422,12 @@ test("화면 — 업무 공유 단추·알림 창·탭, 쓰는 글은 다시 그
   doc.buttons(doc.getElementById("ho-in-body"), "지우기")[0].click();
   assert.doesNotMatch(doc.getElementById("ho-in-body").textContent, /예전에 보내지 못한/);
   assert.equal(A.store.m.has(K.failed), false);
-  // 파일 탭 — 분류 칩(옛 분류는 점선), 100개 뒤 [더 보기], 올리기 칸, 받기
+  // 파일 탭 — 분류 칩(옛 분류는 점선), 100개 뒤 [더 보기], 올리기 칸, 받기, 떠 있는 [글 쓰기]는 숨김
   A.net.down = false;
   doc.getElementById("ho-tab-file").click();
   await A.flush();
-  assert.equal(doc.getElementById("ho-post-pane").style.display, "none");
+  assert.deepEqual([doc.getElementById("ho-post-pane").style.display, doc.getElementById("ho-tab-file").className, doc.getElementById("ho-f-all").className, doc.getElementById("ho-c-open").style.display],
+    ["none", "ho-fbtn on", "ho-fbtn", "none"]);
   const fl = () => doc.getElementById("ho-files");
   const chips = doc.byClass(fl(), "ho-chip");
   assert.deepEqual(chips.map(c => c.textContent), ["전체", "양식", "명단", "규정", "공문", "기타", "옛 분류"]);
@@ -2142,6 +2438,12 @@ test("화면 — 업무 공유 단추·알림 창·탭, 쓰는 글은 다시 그
   await A.flush();
   assert.equal(doc.byClass(fl(), "ho-file").length, 102);
   assert.equal(doc.buttons(fl(), "더 보기").length, 0);
+  // 파일 목록 다시 받기는 머리줄 [새로 받기] 하나(파일 칸 안에 따로 두지 않음)
+  assert.equal(doc.buttons(fl(), "새로 받기").length, 0);
+  const nFiles = A.ops().filter(o => o === "files").length;
+  doc.getElementById("ho-refresh").click();
+  await A.flush();
+  assert.equal(A.ops().filter(o => o === "files").length, nFiles + 1);
   doc.buttons(fl(), "＋ 파일 올리기")[0].click();
   const sel = doc.getElementById("ho-up-cat");
   assert.deepEqual(sel.kids.map(o => o.textContent), ["분류 고르기", "양식", "명단", "규정", "공문", "기타"]);
@@ -2168,15 +2470,22 @@ test("화면 — 업무 공유 단추·알림 창·탭, 쓰는 글은 다시 그
   doc.buttons(row, "받기")[0].click();
   await A.flush();
   assert.deepEqual([A.saved.length, A.saved[0].name, A.saved[0].bytes.toString()], [1, "공문 양식.pdf", "공문 내용"]);
-  // 설정 화면
+  // 거르기를 누르면 글 쪽으로 돌아옴
+  doc.getElementById("ho-f-all").click();
+  await A.flush();
+  assert.deepEqual([doc.getElementById("ho-post-pane").style.display, doc.getElementById("ho-file-pane").style.display, doc.getElementById("ho-f-all").className], ["", "none", "ho-fbtn on"]);
+  // 설정 화면 — 끊긴 동안과 다시 연결된 뒤
+  A.net.down = true;
+  await A.ho.sync();
   const host = doc.createElement("div");
   host.setAttribute("id", "ho-settings");
   doc.body.appendChild(host);
   A.ho.renderSettings();
   assert.equal(doc.text("ho-set-status"), "상태: 김사감 님 — 연결 안 됨");
+  A.net.down = false;
   await A.ho.sync();
   assert.match(host.textContent, /^📨 업무 공유/);
-  assert.match(host.textContent, /공유한 글과 파일은 사감 모두와 운영자\(시트·드라이브\)가 봅니다/);
+  assert.match(host.textContent, /글은 올릴 때 고른 사람만 봅니다\(전체를 고르면 모두\)\. 공용 파일은 팀원 모두가 보고, 운영자는 시트·드라이브에서 모두 봅니다/);
   assert.match(host.textContent, /업무 공유 켜기/);
   assert.equal(doc.text("ho-set-status"), "상태: 김사감 님으로 연결됨");
   // 화면 어디에도 '인계'가 없음
@@ -2204,30 +2513,41 @@ test("설정 — 저장 검사·켜고 끄기·연결 바꾸기·지우기·연�
   assert.equal(t.saveCfg({ url: URL1, code, place: "가".repeat(31) }), "근무지는 30자까지입니다");
   assert.equal(A.store.m.size, 0);
   assert.equal(t.saveCfg({ url: ` ${URL1} `, code: code.toLowerCase(), place: " 태하관 " }), "저장했습니다");
-  assert.deepEqual(A.store.json(K.cfg), { enabled: false, url: URL1, code: raw(code), place: "태하관" });
+  // 연결 번호(무작위 20자)를 함께 저장 — 받아 둔 목록·초안·못 보낸 글을 이 연결로 묶음(설계 표 24)
+  const cfg1 = A.store.json(K.cfg);
+  assert.match(cfg1.cid, ID20);
+  assert.deepEqual(cfg1, { enabled: false, url: URL1, code: raw(code), place: "태하관", cid: cfg1.cid, sid: "" });
   // 꺼진 채로 연결 시험 — 켜지 않고 이름만 확인
   assert.equal(await t.testConnection(), "김사감 님으로 연결됨");
   assert.deepEqual([A.S.on, A.timers.size], [false, 0]);
+  // 같은 주소·코드로 근무지만 바꾸면 연결 번호는 그대로, 켜고 꺼도 그대로
   assert.equal(t.saveCfg({ url: URL1, code: "", place: "서현관" }), "저장했습니다");
-  assert.equal(A.store.json(K.cfg).code, raw(code));
+  assert.deepEqual([A.store.json(K.cfg).code, A.store.json(K.cfg).cid], [raw(code), cfg1.cid]);
   assert.equal(t.setEnabled(true), "켰습니다");
   await A.flush();
-  assert.equal(A.S.on, true);
+  assert.deepEqual([A.S.on, A.S.cid, A.store.json(K.cfg).cid], [true, cfg1.cid, cfg1.cid]);
 
   A.net.down = true;
   assert.equal(await t.testConnection(), "연결 안 됨 — 인터넷과 웹 앱 주소(배포 권한 ‘모든 사용자’)를 확인하세요");
   A.net.down = false;
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ ok: false, error: "busy" }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "busy" }) });
   assert.equal(await t.testConnection(), "서버가 바쁩니다 — 잠시 뒤 다시 시험하세요");
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ ok: false, error: "bad", message: "앱을 새로 고쳐 주세요(옛 판에서 온 요청입니다)" }) });
-  assert.equal(await t.testConnection(), "서버가 받지 않았습니다 — 앱을 새로 고쳐 주세요(옛 판에서 온 요청입니다)");
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "maint", message: "점검 중입니다 — 잠시 뒤 다시 됩니다" }) });
+  assert.equal(await t.testConnection(), "점검 중입니다 — 잠시 뒤 다시 됩니다");
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "bad", message: "요청 형식이 맞지 않습니다" }) });
+  assert.equal(await t.testConnection(), "서버가 받지 않았습니다 — 요청 형식이 맞지 않습니다");
+  // 판이 다른 서버(옛 서버의 거절 포함)
+  for (const o of [{ ok: false, error: "bad", message: "앱을 새로 고쳐 주세요(옛 판에서 온 요청입니다)" }, { proto: 2, ok: true, me: { id: "S01", name: "김사감" }, items: [] }]) {
+    A.net.raw = () => ({ status: 200, text: JSON.stringify(o) });
+    assert.equal(await t.testConnection(), "앱을 새로 고쳐 주세요 — 서버 판이 바뀌었습니다(보낼 글은 그대로 남아 있습니다)");
+  }
   A.net.raw = () => ({ status: 200, text: "<html>" });
   assert.equal(await t.testConnection(), "서버 응답이 이상합니다 — 운영자에게 알려 주세요");
   // 켜진 연결의 코드가 막혔다고 나오면 받은 목록·이름을 바로 지움(감사실장 P3-13)
   assert.ok(A.S.me && A.S.cache && A.store.m.has(K.cache));
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ ok: false, error: "auth" }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "auth" }) });
   assert.equal(await t.testConnection(), "개인 코드를 확인하세요 — 코드가 틀렸거나 중지된 사감입니다");
-  assert.deepEqual([A.S.me, A.S.cache, A.store.m.has(K.cache), A.S.authBlocked === A.S.runCf], [null, null, false, true]);
+  assert.deepEqual([A.S.me, A.S.cache, A.store.m.has(K.cache), A.S.authBlocked === A.S.cid], [null, null, false, true]);
   A.net.raw = null;
   await A.ho.sync();
   assert.deepEqual([A.S.authBlocked, A.S.me.name, A.store.m.has(K.cache)], ["", "김사감", true]);
@@ -2270,9 +2590,13 @@ test("설정 — 저장 검사·켜고 끄기·연결 바꾸기·지우기·연�
   assert.equal(A.store.json(K.cfg).code, raw(code));
   assert.match(A.log.confirm.at(-1), /아직 보내지 못한 글이 있을 수 있습니다/);
   assert.ok(A.store.m.has(K.cache));
+  const cidBefore = A.store.json(K.cfg).cid;
   A.answers.push(true);
   assert.equal(t.saveCfg({ url: URL1, code: code2 }), "저장했습니다");
   assert.equal(A.store.m.has(K.cache), false);
+  // 코드를 바꾸면 새 연결 번호
+  assert.match(A.store.json(K.cfg).cid, ID20);
+  assert.notEqual(A.store.json(K.cfg).cid, cidBefore);
 
   // 지우기 — 못 보낸 건수를 알리고, 보낼 목록은 남김
   A.answers.push(false);
@@ -2432,11 +2756,12 @@ test("코드 검사 — HTML을 넣는 길이 없음, '인계'라는 말이 없�
   assert.deepEqual([...new Set([...html.matchAll(/Handover\.(\w+)/g)].map(m => m[1]))].sort(), ["freeSpace", "renderSettings", "start", "version"]);
   assert.equal(/Handover\.version===2/.test(html), true);
   assert.equal(/Handover\.version===1/.test(html), false);
-  assert.ok(html.includes("handover.js?v=2"));
+  assert.ok(html.includes("handover.js?v=3"));
+  assert.equal(html.includes("handover.js?v=2"), false);
   assert.equal(html.includes("ho-share"), false);
   const sw = readFileSync(new URL("../service-worker.js", import.meta.url), "utf8");
-  assert.ok(sw.includes("'./handover.js?v=2'"));
-  assert.equal(sw.includes("handover.js?v=1"), false);
+  assert.ok(sw.includes("'./handover.js?v=3'"));
+  assert.equal(/handover\.js\?v=[12]/.test(sw), false);
 });
 
 test("근무일지 추가(index.html) — 저장이 실패하면 기록을 빼고 입력·패널을 그대로, 성공하면 지금처럼 비우고 '추가됨'", () => {
@@ -2472,40 +2797,57 @@ function toolbarDoc() {
   return doc;
 }
 
-test("연결 바뀜 — 지문(32비트)이 같은 다른 주소도 새 연결로 보고, 옛 서버용 글은 보내지 않음(감사실장 final)", async () => {
+test("연결 바뀜 — 주소·코드를 바꾸면 새 연결 번호, 옛 연결의 받아 둔 목록은 읽지 않고 옛 서버용 글은 보내지 않음(설계 표 24)", async () => {
   const s = boot();
   const code = s.staff[0].code;
-  // 같은 코드로 지문이 같은 두 주소를 찾음(생일 문제 — 수만 번이면 나옴)
-  const seen = new Map();
-  let u1 = "", u2 = "";
-  for (let i = 0; !u2; i++) {
-    const u = `https://script.google.com/macros/s/AKfycbCOLL${i.toString(36).padStart(8, "0")}/exec`;
-    const f = P.cfOf(u, raw(code));
-    if (seen.has(f)) { u1 = seen.get(f); u2 = u; } else seen.set(f, u);
-  }
-  assert.equal(P.cfOf(u1, raw(code)), P.cfOf(u2, raw(code)));
+  const u1 = URL1, u2 = URL2;
   const servers = { [u1]: s, [u2]: s };
   const st = memStore();
   const A = makeClient(s, { servers, store: st });
   await A.connect(code, { url: u1 });
-  assert.equal(A.S.sv, svOf(u1));
+  const cid1 = A.S.cid;
+  assert.match(cid1, ID20);
+  assert.deepEqual([A.S.sv, st.json(K.cache).cid, st.json(K.cache).u], [svOf(u1), cid1, u1]);
   A.net.down = true;
   const id = await A.post("첫 주소용 글");
   A.net.down = false;
-  // 다른 창이 주소만 바꿈(지문은 같음) → 이 창도 새 연결로 다시 켜고, 첫 주소용 글은 못 보낸 글로
+  // 다른 창이 주소만 바꿈 → 이 창도 새 연결로 다시 켜고, 첫 주소용 글은 못 보낸 글로
   const W = makeClient(s, { servers, store: st });
   const oldCache = st.get(K.cache);
   assert.equal(W.t.saveCfg({ url: u2, code, place: "" }), "저장했습니다");
-  // 첫 주소에서 받아 둔 목록이 남아 있어도(지문이 같아도) 새 주소의 것으로 읽지 않음
+  const cid2 = st.json(K.cfg).cid;
+  assert.notEqual(cid2, cid1);
+  // 첫 연결에서 받아 둔 목록이 남아 있어도 새 연결의 것으로 읽지 않음
   st.set(K.cache, oldCache);
   A.fire(K.cfg);
-  assert.deepEqual([A.S.on, A.S.cache, A.S.me], [true, null, null]);
+  assert.deepEqual([A.S.on, A.S.cid, A.S.cache, A.S.me], [true, cid2, null, null]);
   await A.flush();
   assert.equal(A.S.sv, svOf(u2));
   assert.equal(A.net.calls.some(c => c.url === u2 && c.op === "post"), false);
   assert.equal(hoRows(s).some(r => r[0] === id), false);
   const f = A.t.readFailed2();
-  assert.deepEqual([f.length, f[0].id, f[0].msg, f[0].oid, f[0].sv, f[0].sid], [1, id, OTHER_BIND, "p:" + id, svOf(u1), s.staff[0].id]);
+  // 다른 서버용 글의 기록은 그 글을 만든 연결 번호로(지금 연결에서는 내용이 숨겨짐 — 결정 12)
+  assert.deepEqual([f.length, f[0].id, f[0].msg, f[0].oid, f[0].sv, f[0].sid, f[0].cid], [1, id, OTHER_BIND, "p:" + id, svOf(u1), s.staff[0].id, cid1]);
+  assert.deepEqual([st.json(K.cache).cid, st.json(K.cache).u], [cid2, u2]);
+
+  // 주소·코드가 같아도 연결 번호가 다른 받아 둔 목록은 읽지 않음(설정을 지웠다 다시 적은 경우)
+  const stale = st.json(K.cache);
+  stale.cid = cid1;
+  const B = makeClient(s, { servers, store: memStore({ [K.cfg]: st.get(K.cfg), [K.cache]: JSON.stringify(stale) }) });
+  B.net.down = true;
+  B.ho.start();
+  await B.flush();
+  assert.deepEqual([B.S.on, B.S.cid, B.S.cache, B.S.me], [true, cid2, null, null]);
+  // 연결 번호가 없는 옛 설정 — 켤 때 새로 만들어 저장
+  const old = JSON.parse(st.get(K.cfg));
+  delete old.cid;
+  const C = makeClient(s, { servers, store: memStore({ [K.cfg]: JSON.stringify(old) }) });
+  C.net.down = true;
+  C.ho.start();
+  await C.flush();
+  assert.match(C.S.cid, ID20);
+  assert.equal(C.store.json(K.cfg).cid, C.S.cid);
+  assert.equal(C.S.on, true);
 });
 
 test("잠금을 기다리는 사이 다른 창이 끄거나 사감을 바꾸면 — 글·삭제·파일을 옛 연결로 보내지 않음(감사실장 final)", async () => {
@@ -2519,7 +2861,7 @@ test("잠금을 기다리는 사이 다른 창이 끄거나 사감을 바꾸면 
   // (1) 보내기 표식을 쓰려고 잠금을 기다리는 사이 끔(알림은 아직 안 옴) → 요청을 보내지 않고 글은 남김
   // (표식이 아직 없는 내 글 — 넣은 뒤 아직 보내 보지 않은 것)
   const id = id20("wait1");
-  st.set(K.outbox, JSON.stringify([ox("post", id, { cf: A.S.runCf, me: s.staff[0].id, sv: SV1, body: "기다리다 끈 글" })]));
+  st.set(K.outbox, JSON.stringify([ox("post", id, { cf: A.S.cid, me: s.staff[0].id, sv: SV1, body: "기다리다 끈 글" })]));
   let arm = 0, rel = null;
   const req0 = L.request;
   L.request = (name, a, b) => { if (name === "handover-outbox" && arm && ++arm === 3) rel = L.hold(name); return req0(name, a, b); };
@@ -2597,7 +2939,7 @@ test("인증 실패 — 진행 중인 요청을 끊고, 먼저 보낸 목록 요
   assert.equal(lc.op, "list");
   // 그사이 파일 목록이 코드 막힘(auth)을 받음 — 붙잡힌 목록 요청은 끊음
   A.net.gate = null;
-  A.net.raw = req => req.op === "files" ? { status: 200, text: JSON.stringify({ ok: false, error: "auth" }) } : null;
+  A.net.raw = req => req.op === "files" ? { status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "auth" }) } : null;
   await A.t.filesLoad(false);
   A.net.raw = null;
   assert.deepEqual([A.S.authBlocked !== "", A.S.me, A.S.cache, A.store.m.has(K.cache)], [true, null, null, false]);
@@ -2610,7 +2952,7 @@ test("인증 실패 — 진행 중인 요청을 끊고, 먼저 보낸 목록 요
   assert.equal(A.S.lastErr, "개인 코드를 확인하세요");
 });
 
-test("못 보낸 글로 옮기기 — 끊긴 뒤 다시 해도 한 건, 원래 서버·사감 표시, 가득 차면 화면에 원문 전체로 보이고 버림, [다시 쓰기]는 20건이어도(감사실장 final)", async () => {
+test("못 보낸 글로 옮기기 — 끊긴 뒤 다시 해도 한 건, 원래 서버·사감 표시, 가득 차면 화면에 내용 없이 보이고 버림(결정 12), [다시 쓰기]는 20건이어도(감사실장 final)", async () => {
   const s = boot(), s2 = boot();
   const servers = { [URL1]: s, [URL2]: s2 };
   const me1 = s.staff[0].id;
@@ -2622,11 +2964,15 @@ test("못 보낸 글로 옮기기 — 끊긴 뒤 다시 해도 한 건, 원래 �
   const A = makeClient(s2, { servers, store: st, doc });
   await A.connect(s2.staff[0].code, { url: URL2 });
   assert.equal(A.t.peekOutbox().length, 0);
-  assert.deepEqual(A.t.readFailed2(), [half]);
-  // 원래 서버·사감이 다른 못 보낸 글은 그렇다고 보임
+  // 판 바꿈 전에 남은 못 보낸 글 — 쓴 사람(서버 주소 지문·사감 ID)이 적힌 것은 지금 연결이 아닌 새 연결 번호(그 사람으로 확인될 때만 보임 — 감사 지적)
+  const f1 = A.t.readFailed2();
+  assert.deepEqual(f1, [{ ...half, cid: f1[0].cid }]);
+  assert.match(f1[0].cid, ID20);
+  assert.notEqual(f1[0].cid, A.S.cid);
+  // 원래 서버·사감이 다른 못 보낸 글은 내용을 숨기고 [버리기]만
   doc.getElementById("ho-btn").click();
   await A.flush();
-  assert.ok(doc.allText().includes("(다른 서버·사감용이었음)"));
+  assert.ok(doc.allText().includes("글 — 다른 개인 코드로 보내지 못한 것(내용은 숨김"));
 
   // (2) 못 보낸 글이 20건으로 가득 차면 다른 서버용 글을 옮기지 못함 → 보낼 목록에 남고 화면에 원문 전체·[버리기]
   const more = Array.from({ length: 19 }, (_, i) => ({ op: "post", id: id20("full" + String.fromCharCode(65 + i)), body: "가득 " + i, place: "", msg: "거절", at: NOW + i, oid: "p:" + id20("full" + String.fromCharCode(65 + i)), sv: SV2, sid: s2.staff[0].id }));
@@ -2641,7 +2987,9 @@ test("못 보낸 글로 옮기기 — 끊긴 뒤 다시 해도 한 건, 원래 �
   assert.equal(A.t.readFailed2().length, 20);
   A.t.renderInbox();
   assert.ok(doc.allText().includes("다른 서버·다른 사감용이라 보내지 않은 것 1건"));
-  assert.ok(doc.allText().includes("글 「" + long + "」"));
+  // 다른 사람 것일 수 있어 내용은 숨김(결정 12) — 글은 보낼 목록에 그대로 남아 못 보낸 글에 자리가 나면 그 연결 것으로 옮겨짐
+  assert.ok(doc.allText().includes("글(내용은 숨김)"));
+  assert.ok(!doc.allText().includes("둘째 줄"));
   A.answers.push(false);
   assert.equal(await A.t.dropStuck(x3.oid), "");
   assert.equal(A.t.peekOutbox().length, 1);
@@ -2653,13 +3001,14 @@ test("못 보낸 글로 옮기기 — 끊긴 뒤 다시 해도 한 건, 원래 �
   // (3) 20건이 차 있어도 새 글은 막고, [다시 쓰기]는 올릴 수 있음(그 원문 자리를 이어 씀)
   await A.flush();
   assert.equal(await A.t.openCompose(), "");
-  A.t.editDraft({ body: "새 글" });
+  A.t.editDraft({ body: "새 글", scope: "전체" });
   assert.equal(await A.t.submitPost(), "못 보낸 글이 20건입니다 — 못 보낸 글을 먼저 정리해 주세요");
   assert.equal(A.t.cancelCompose(), "");
   await A.flush();
   const e = A.t.readFailed2().find(x => x.id === more[0].id);
   assert.equal(await A.t.openCompose({ body: e.body, place: e.place, from: { id: e.id, at: e.at } }), "");
   const nid = A.S.draft.id;
+  A.t.editDraft({ scope: "전체" });
   assert.equal(await A.t.submitPost(), "");
   await A.flush();
   assert.equal(hoRows(s2).some(r => r[0] === nid), true);
@@ -2679,6 +3028,14 @@ test("글 쓰기 칸 — 올리는 중에는 입력 칸을 잠그고, 저장 못
   const ta = doc.getElementById("ho-c-text"), pl = doc.getElementById("ho-c-place");
   ta.value = "잠글 글";
   ta.fire("input");
+  // 받는 사람을 고르기 전에는 [올리기]가 꺼져 있음
+  const sendBtn = () => doc.getElementById("ho-c-send");
+  assert.equal(sendBtn().disabled, true);
+  doc.getElementById("ho-c-s-전체").click();
+  await A.flush();
+  assert.equal(A.S.draft.scope, "전체");
+  assert.deepEqual([sendBtn().disabled, sendBtn().textContent], [false, "1명에게 올리기"]);
+  assert.equal(doc.getElementById("ho-c-text"), ta);
   assert.deepEqual([!!ta.readOnly, !!pl.readOnly], [false, false]);
   const rel = A.env.locks.hold("handover-outbox");
   const p = A.t.submitPost();
@@ -2691,7 +3048,7 @@ test("글 쓰기 칸 — 올리는 중에는 입력 칸을 잠그고, 저장 못
 
   // 저장 못 한 초안 — 껐다 켜도 화면의 마지막 글이 남고, 켠 뒤 다시 저장
   assert.equal(await A.t.openCompose(), "");
-  A.t.editDraft({ body: "저장된 앞부분" });
+  A.t.editDraft({ body: "저장된 앞부분", scope: "전체" });
   A.store.failSet = new Set([K.draft]);
   A.t.editDraft({ body: "저장된 앞부분 + 저장 못 한 뒷부분" });
   assert.match(A.S.draftWarn, /쓰던 글을 저장하지 못했습니다/);
@@ -2752,15 +3109,1399 @@ test("공용 파일 — 응답을 잃은 뒤 분류가 없어져도 다시 누�
   const me = { id: s.staff[0].id, name: s.staff[0].name };
   doc.getElementById("ho-btn").click();
   await A.flush();
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ ok: true, me, cats: ["양식"], items: [], next: "", oldCats: Array.from({ length: 50 }, (_, i) => "옛" + i), oldMore: true }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: true, me, cats: ["양식"], items: [], next: "", oldCats: Array.from({ length: 50 }, (_, i) => "옛" + i), oldMore: true }) });
   t.showTab("file");
   await A.flush();
   A.net.raw = null;
   assert.deepEqual([t.S.F.old.length, t.S.F.oldMore], [50, true]);
   assert.ok(doc.allText().includes("옛 분류가 더 있습니다 — 나머지는 \"전체\"에서 찾으세요"));
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ ok: true, me, cats: ["양식"], items: [], next: "", oldCats: ["옛0"] }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: true, me, cats: ["양식"], items: [], next: "", oldCats: ["옛0"] }) });
   await t.filesLoad(false);
   A.net.raw = null;
   assert.equal(t.S.F.oldMore, false);
   assert.equal(doc.allText().includes("옛 분류가 더 있습니다"), false);
+});
+
+// 팀원 상태 바꾸기(사감 탭 줄을 고쳐 씀 — "사용"·"중지")
+function setSt(s, i, st) {
+  const x = s.staff[i];
+  s.sheet("사감").put(i + 2, [x.id, x.name, x.code, st, x.made, x.team]);
+}
+// 보드의 카드 본문들·본문으로 카드 찾기
+function boardOf(doc) {
+  const ib = () => doc.getElementById("ho-in-body");
+  const cards = () => doc.byClass(ib(), "ho-card");
+  return {
+    ib, bodies: () => cards().map(c => doc.byClass(c, "ho-body")[0].textContent),
+    cardOf: t => cards().find(c => doc.byClass(c, "ho-body")[0].textContent === t),
+    chip: name => doc.byClass(doc.getElementById("ho-team"), "ho-pc").find(c => c.kids[0].textContent === name)
+  };
+}
+const PROTO_TEXT = "앱을 새로 고쳐 주세요 — 서버 판이 바뀌었습니다(보낼 글은 그대로 남아 있습니다)";
+
+test("업무 보드 — 거르기(전체·나에게·미조치)·사람 칩(명단 밖 작성자는 그 밖 줄)·찾기·확인 현황(대기·중지)·긴급 미확인 먼저·카드 펼치기·조치 완료", async () => {
+  const s = boot(["김사감", "이사감", ["박교사", "교사"], "최사감"]);
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  const [B, C, D] = [makeClient(s), makeClient(s), makeClient(s)];
+  await B.connect(s.staff[1].code);
+  await C.connect(s.staff[2].code);
+  await D.connect(s.staff[3].code);
+  const later = () => { s.clock.now += 60e3; };
+  await D.post("최사감 공지"); later();
+  await B.post("이사감 사감 글", { scope: "사감", need: true }); later();
+  await B.post("급한 글", { scope: "직접", pick: [s.staff[0].id], urgent: true }); later();
+  await C.post("교사 글 순찰"); later();
+  await A.post("내 글", { scope: "직접", pick: [s.staff[1].id], place: "서현관" }); later();
+  // 최사감이 중지됨 — 팀원 명단에서 빠지지만 이미 받은 글은 그대로
+  setSt(s, 3, "중지");
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  const { ib, bodies, cardOf, chip } = boardOf(doc);
+  const line = (t, cls) => doc.byClass(cardOf(t), cls)[0].textContent;
+  assert.deepEqual(["ho-f-all", "ho-f-me", "ho-f-open"].map(doc.text), ["전체", "나에게 4", "미조치 1"]);
+  // 팀원 판 — 소속별 줄, 명단 밖 작성자는 "그 밖"(읽기 전용), 칩 숫자 = 그 사람이 나에게 보낸 확인 안 한 글
+  const team = doc.getElementById("ho-team");
+  assert.deepEqual(doc.byClass(team, "ho-trow").map(r => r.kids.map(k => k.textContent)), [["사감", "김사감(나)", "이사감2"], ["교사", "박교사1"], ["그 밖", "최사감1"]]);
+  assert.deepEqual(doc.byClass(team, "ho-pc").map(c => c.className), ["ho-pc me", "ho-pc", "ho-pc", "ho-pc ro"]);
+  // 이름과 숫자는 따로 — 긴 이름은 이름만 줄임표로 잘리고 숫자는 늘 보임
+  assert.deepEqual(doc.byClass(team, "ho-pc").map(c => c.kids.map(k => k.className)), [["nm"], ["nm", "n"], ["nm", "n"], ["nm", "n"]]);
+  // 카드 — 확인 안 한 긴급 글이 맨 위, 나머지는 최신 먼저
+  assert.deepEqual(bodies(), ["급한 글", "내 글", "교사 글 순찰", "이사감 사감 글", "최사감 공지"]);
+  assert.equal(cardOf("급한 글").className, "ho-card unread urg");
+  assert.equal(cardOf("내 글").className, "ho-card");
+  assert.match(line("최사감 공지", "ho-from"), /^최사감 → 전체 3명 · /);
+  assert.match(line("이사감 사감 글", "ho-from"), /^이사감 → 사감 2명 · /);
+  assert.match(line("급한 글", "ho-from"), /^이사감 → 김사감 · /);
+  assert.match(line("내 글", "ho-from"), /^김사감 → 이사감 · /);
+  assert.deepEqual(["최사감 공지", "이사감 사감 글", "내 글"].map(t => line(t, "ho-acks")), ["확인 0/3 · 대기 3", "확인 0/2 · 대기 1 · 중지 1", "확인 0/1 · 대기 1"]);
+  assert.deepEqual([line("급한 글", "ho-tags"), line("이사감 사감 글", "ho-tags")], ["긴급", "조치 필요"]);
+  // 거르기
+  doc.getElementById("ho-f-me").click();
+  assert.deepEqual([doc.getElementById("ho-f-me").className, doc.getElementById("ho-f-all").className], ["ho-fbtn on", "ho-fbtn"]);
+  assert.deepEqual(bodies(), ["급한 글", "교사 글 순찰", "이사감 사감 글", "최사감 공지"]);
+  doc.getElementById("ho-f-open").click();
+  assert.deepEqual(bodies(), ["이사감 사감 글"]);
+  doc.getElementById("ho-f-all").click();
+  // 사람 칩 — 그 사람이 쓴 글 + 내가 그 사람에게 보낸 글, 거르기와 함께, 다시 누르면 풂
+  chip("이사감").click();
+  assert.deepEqual([bodies(), chip("이사감").className], [["급한 글", "내 글", "이사감 사감 글"], "ho-pc on"]);
+  // 팀원 판이 보이는 동안은 거르기 줄의 "선택:"을 숨김
+  assert.deepEqual([doc.text("ho-sel"), doc.getElementById("ho-sel").style.display], ["선택: 이사감 ✕", "none"]);
+  doc.getElementById("ho-f-me").click();
+  assert.deepEqual(bodies(), ["급한 글", "이사감 사감 글"]);
+  doc.getElementById("ho-f-all").click();
+  chip("이사감").click();
+  assert.equal(bodies().length, 5);
+  chip("최사감").click();
+  assert.deepEqual([bodies(), chip("최사감").className], [["최사감 공지"], "ho-pc on ro"]);
+  chip("김사감(나)").click();
+  assert.deepEqual([bodies(), chip("김사감(나)").className], [["내 글"], "ho-pc on me"]);
+  chip("김사감(나)").click();
+  // 찾기 — 본문·이름·근무지
+  const q = doc.getElementById("ho-q");
+  const find = v => { q.value = v; q.fire("input"); return bodies(); };
+  assert.deepEqual(find("순찰"), ["교사 글 순찰"]);
+  assert.deepEqual(find("최사감"), ["최사감 공지"]);
+  assert.deepEqual(find("서현관"), ["내 글"]);
+  assert.deepEqual([find("없는 말"), doc.byClass(ib(), "ho-empty")[0].textContent], [[], "맞는 글이 없습니다."]);
+  assert.equal(find("").length, 5);
+  // 카드 펼치기 — 받는 사람마다 확인·대기·중지, 남의 글에는 받는 사람 더하기 없음
+  doc.byClass(cardOf("이사감 사감 글"), "ho-cmain")[0].click();
+  assert.deepEqual(doc.byClass(cardOf("이사감 사감 글"), "ho-det")[0].kids.map(k => k.textContent), ["김사감 — 대기", "최사감 — 중지"]);
+  assert.equal(doc.byClass(cardOf("이사감 사감 글"), "ho-body")[0].className, "ho-body");
+  assert.equal(doc.buttons(cardOf("이사감 사감 글"), "받는 사람 더하기").length, 0);
+  doc.byClass(cardOf("이사감 사감 글"), "ho-cmain")[0].click();
+  assert.deepEqual([doc.byClass(cardOf("이사감 사감 글"), "ho-det").length, doc.byClass(cardOf("이사감 사감 글"), "ho-body")[0].className], [0, "ho-body clip"]);
+  // 긴급 글을 확인하면 제자리(최신 순)로
+  doc.buttons(cardOf("급한 글"), "확인했어요")[0].click();
+  await A.flush();
+  assert.deepEqual(bodies(), ["내 글", "교사 글 순찰", "급한 글", "이사감 사감 글", "최사감 공지"]);
+  assert.deepEqual([line("급한 글", "ho-acks"), doc.text("ho-f-me"), cardOf("급한 글").className], ["확인 1/1", "나에게 3", "ho-card urg"]);
+  // 조치 완료 — 메모를 받아 보냄, 미조치 수가 빠짐
+  A.env.prompt = () => "현장 확인함";
+  doc.buttons(cardOf("이사감 사감 글"), "조치 완료")[0].click();
+  await A.flush();
+  assert.equal(doc.text("ho-f-open"), "미조치");
+  assert.match(cardOf("이사감 사감 글").textContent, /조치 완료: 김사감/);
+  assert.equal(ackRows(s).filter(r => r[3] === "조치 완료" && r[1] === s.staff[0].id).map(r => r[5]).join(), "현장 확인함");
+});
+
+test("받는 사람 더하기 — 내 판 3 글(전체 아님)을 펼쳐야 단추, 같은 사람이면 같은 요청 번호(응답을 잃어도 서버에 한 번), 서버 거절은 패널에, 더할 사람이 없으면 알림", async () => {
+  const s = boot(["김사감", "이사감", ["박교사", "교사"], "최사감"]);
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  const id = await A.post("더할 글", { scope: "직접", pick: [s.staff[1].id] });
+  s.clock.now += 60e3;
+  await A.post("전체 글");
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  const { cardOf } = boardOf(doc);
+  const panel = () => doc.byClass(cardOf("더할 글"), "ho-up")[0];
+  // 접힌 카드·전체 글에는 단추 없음
+  assert.equal(doc.buttons(cardOf("더할 글"), "받는 사람 더하기").length, 0);
+  doc.byClass(cardOf("전체 글"), "ho-cmain")[0].click();
+  assert.equal(doc.buttons(cardOf("전체 글"), "받는 사람 더하기").length, 0);
+  doc.byClass(cardOf("더할 글"), "ho-cmain")[0].click();
+  doc.buttons(cardOf("더할 글"), "받는 사람 더하기")[0].click();
+  // 나·이미 받는 사람을 뺀 지금 팀원, 고르기 전에는 꺼진 단추
+  assert.deepEqual(doc.byClass(panel(), "ho-pc").map(c => c.textContent), ["박교사", "최사감"]);
+  assert.equal(doc.buttons(panel(), "더하기")[0].getAttribute("disabled"), "true");
+  doc.byClass(panel(), "ho-pc")[0].click();
+  assert.equal(doc.byClass(panel(), "ho-pc")[0].className, "ho-pc on");
+  // 응답만 잃음 — 다시 누르면 같은 요청 번호, 서버에는 한 줄
+  A.net.drop = 1;
+  doc.buttons(panel(), "1명 더하기")[0].click();
+  await A.flush();
+  assert.equal(A.S.add.msg, "보내지 못했습니다 — 연결을 확인하고 다시 누르세요");
+  assert.match(panel().textContent, /보내지 못했습니다 — 연결을 확인하고 다시 누르세요/);
+  doc.buttons(panel(), "1명 더하기")[0].click();
+  await A.flush();
+  const calls = A.net.calls.filter(c => c.op === "addto");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].req.data.req, calls[1].req.data.req);
+  assert.deepEqual(calls[1].req.data.ids, [s.staff[2].id]);
+  assert.deepEqual([A.S.add, A.log.notify.at(-1)], [null, "받는 사람을 더했습니다"]);
+  assert.equal(ackRows(s).filter(r => r[3] === "더함").length, 1);
+  assert.match(doc.byClass(cardOf("더할 글"), "ho-from")[0].textContent, /^김사감 → 이사감·박교사 · /);
+  assert.match(doc.byClass(cardOf("더할 글"), "ho-det")[0].textContent, /더함: 박교사/);
+  // 더한 사람은 이제 그 글을 봄
+  const C = makeClient(s);
+  await C.connect(s.staff[2].code);
+  assert.ok(C.t.view().some(x => x.id === id));
+  // 서버 거절(고른 사이 중지됨) — 패널에 서버 문구, 기록은 그대로
+  doc.buttons(cardOf("더할 글"), "받는 사람 더하기")[0].click();
+  assert.deepEqual(doc.byClass(panel(), "ho-pc").map(c => c.textContent), ["최사감"]);
+  doc.byClass(panel(), "ho-pc")[0].click();
+  setSt(s, 3, "중지");
+  doc.buttons(panel(), "1명 더하기")[0].click();
+  await A.flush();
+  assert.equal(A.S.add.msg, "더할 수 없는 팀원이 있습니다 — 다시 골라 주세요");
+  assert.match(panel().textContent, /더할 수 없는 팀원이 있습니다/);
+  assert.equal(ackRows(s).filter(r => r[3] === "더함").length, 1);
+  doc.buttons(cardOf("더할 글"), "더하기 닫기")[0].click();
+  assert.equal(panel(), undefined);
+  // 새 명단에 더할 사람이 없음
+  await A.ho.sync();
+  doc.buttons(cardOf("더할 글"), "받는 사람 더하기")[0].click();
+  assert.deepEqual([doc.byClass(panel(), "ho-pc").length, doc.byClass(panel(), "ho-status")[0].textContent], [0, "더할 수 있는 팀원이 없습니다"]);
+  noLeak(A, s.staff[0].code);
+});
+
+test("자주 쓰는 문장 — 분류를 누르면 문장 칩, 글 칸을 누른 적이 없으면 끝에 띄어 붙이고 누른 뒤에는 커서 자리에, 2000자에서 자름, 문장이 없으면 줄이 없음 / 판이 다르면 머리 띠", async () => {
+  const s = boot();
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  doc.getElementById("ho-c-open").click();
+  await A.flush();
+  const ph = () => doc.getElementById("ho-c-ph");
+  const chips = () => doc.byClass(ph(), "ho-chip").map(c => c.textContent);
+  assert.match(ph().textContent, /^자주 쓰는 문장/);
+  assert.deepEqual(chips(), ["순찰", "시설", "일반"]);
+  A.t.editDraft({ body: "오늘 밤" });
+  doc.buttons(ph(), "순찰")[0].click();
+  assert.deepEqual(chips(), ["순찰", "시설", "일반", "순찰 이상 없음"]);
+  doc.buttons(ph(), "순찰 이상 없음")[0].click();
+  const ta = doc.getElementById("ho-c-text");
+  assert.deepEqual([A.S.draft.body, ta.value, A.store.json(K.draft).body], ["오늘 밤 순찰 이상 없음", "오늘 밤 순찰 이상 없음", "오늘 밤 순찰 이상 없음"]);
+  // 글 칸을 누른 뒤 — 고른 자리를 바꿈
+  ta.fire("focus");
+  ta.selectionStart = 0;
+  ta.selectionEnd = 2;
+  doc.buttons(ph(), "일반")[0].click();
+  assert.deepEqual(chips(), ["순찰", "시설", "일반", "확인 부탁드립니다"]);
+  doc.buttons(ph(), "확인 부탁드립니다")[0].click();
+  assert.equal(A.S.draft.body, "확인 부탁드립니다 밤 순찰 이상 없음");
+  // 끝에 붙여 2000자를 넘으면 자름
+  A.t.editDraft({ body: "가".repeat(LIM.body - 3) });
+  ta.selectionStart = ta.selectionEnd = LIM.body - 3;
+  doc.buttons(ph(), "확인 부탁드립니다")[0].click();
+  assert.equal(A.S.draft.body, "가".repeat(LIM.body - 3) + " 확인");
+  // 분류를 다시 누르면 접음
+  doc.buttons(ph(), "일반")[0].click();
+  assert.deepEqual(chips(), ["순찰", "시설", "일반"]);
+  // 운영자가 문장을 모두 지우면 줄이 없음
+  s.sheet("문장").deleteRows(2, 3);
+  await A.ho.sync();
+  assert.equal(ph().textContent, "");
+  A.answers.push(true);
+  assert.equal(A.t.cancelCompose(), "");
+  // 머리 띠 — 판이 다른 서버면 띠, 점검 중은 받은 시각 줄에 서버 문구, 다시 통하면 띠가 사라짐
+  assert.equal(doc.text("ho-band"), "");
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "maint", message: "점검 중입니다 — 잠시 뒤 다시 됩니다" }) });
+  await A.ho.sync();
+  assert.deepEqual([doc.text("ho-band"), doc.text("ho-stat").replace(/\d{2}:\d{2}/, "hh:mm")], ["", "마지막 받음 hh:mm — 점검 중입니다 — 잠시 뒤 다시 됩니다"]);
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 2, ok: true, items: [] }) });
+  await A.ho.sync();
+  assert.equal(doc.text("ho-band"), PROTO_TEXT);
+  A.net.raw = null;
+  await A.ho.sync();
+  assert.deepEqual([doc.text("ho-band"), /^받음 \d{2}:\d{2}$/.test(doc.text("ho-stat"))], ["", true]);
+});
+
+test("옛 초안(v1) — 본문·근무지·번호·[다시 쓰기] 원문만 새 초안으로(받는 사람은 비움), 새 초안이 있으면 같은 번호일 때만 옛것을 지움, 저장 못 하면 옛것을 남김", async () => {
+  const s = boot();
+  const base = makeClient(s);
+  await base.connect(s.staff[0].code);
+  const cfg = base.store.m.get(K.cfg);
+  const d1 = { id: id20("old"), body: "옛 초안 본문", place: "태하관", from: { id: "abcd1234", at: 5 } };
+  const run = async init => { const c = makeClient(s, { store: memStore({ [K.cfg]: cfg, ...init }) }); c.ho.start(); await c.flush(); return c; };
+  const A = await run({ [K.draft1]: JSON.stringify(d1) });
+  assert.equal(A.store.m.has(K.draft1), false);
+  // 처음 확인한 사감을 옮긴 초안의 쓴 사람으로 적음(코드를 바꿨다 돌아와도 보이게 — 감사 지적)
+  assert.deepEqual(A.store.json(K.draft), { id: d1.id, body: "옛 초안 본문", place: "태하관", scope: "", pick: [], urgent: false, need: false, from: { id: "abcd1234", at: 5 }, cid: A.S.cid,
+    sv: A.S.sv, sid: s.staff[0].id });
+  assert.equal(await A.t.openCompose(), "");
+  assert.deepEqual([A.S.draft.id, A.S.draft.body, A.S.draft.scope], [d1.id, "옛 초안 본문", ""]);
+  assert.equal(await A.t.submitPost(), "받는 사람을 고르세요");
+  // 같은 번호의 새 초안이 이미 있음 — 옛것만 지움
+  const d2 = A.store.m.get(K.draft);
+  const B = await run({ [K.draft1]: JSON.stringify(d1), [K.draft]: d2 });
+  assert.deepEqual([B.store.m.has(K.draft1), B.store.m.get(K.draft)], [false, d2]);
+  // 다른 글의 새 초안 — 둘 다 그대로, 새 초안을 버린 뒤 다음에 켤 때 옮김
+  const other = JSON.stringify({ ...JSON.parse(d2), id: id20("new"), body: "새 초안" });
+  const C = await run({ [K.draft1]: JSON.stringify(d1), [K.draft]: other });
+  assert.deepEqual([C.store.m.get(K.draft1), C.store.m.get(K.draft)], [JSON.stringify(d1), other]);
+  assert.equal(await C.t.openCompose(), "");
+  assert.equal(C.S.draft.body, "새 초안");
+  C.answers.push(true);
+  assert.equal(C.t.cancelCompose(), "");
+  const C2 = makeClient(s, { store: C.store });
+  C2.net.down = true;
+  C2.ho.start();
+  await C2.flush();
+  assert.deepEqual([C.store.m.has(K.draft1), C.store.json(K.draft).body], [false, "옛 초안 본문"]);
+  // 모양이 깨진 옛 초안은 옮기지 않음, 새 초안을 저장하지 못하면 옛것을 남김
+  const E = await run({ [K.draft1]: JSON.stringify({ id: "짧음", body: "x" }) });
+  assert.deepEqual([E.store.m.has(K.draft1), E.store.m.has(K.draft)], [true, false]);
+  const st = memStore({ [K.cfg]: cfg, [K.draft1]: JSON.stringify(d1) });
+  st.failSet = new Set([K.draft]);
+  const F = makeClient(s, { store: st });
+  F.net.down = true;
+  F.ho.start();
+  await F.flush();
+  assert.deepEqual([st.m.has(K.draft1), st.m.has(K.draft)], [true, false]);
+});
+
+test("옛 보낼 목록(v2) — 글은 받는 사람을 다시 고르게 못 보낸 글로(서버에 닿았을 수 있으면 표시), 확인·삭제는 새 목록으로 옮겨 보냄, 목록에 같은 글(번호·작성자·본문·근무지)이 있으면 빼고 없으면 표시를 남김, 가득 차면 원본에 남김", async () => {
+  const s = boot();
+  const code = s.staff[0].code, me = s.staff[0].id;
+  const A0 = makeClient(s);
+  await A0.connect(code);
+  const sent = await A0.post("이미 올라간 글");
+  const gone = await A0.post("지울 글");
+  const B = makeClient(s);
+  await B.connect(s.staff[1].code);
+  const bid = await B.post("이사감 글");
+  const cfg = A0.store.m.get(K.cfg), cid = A0.S.cid;
+  const v2 = [
+    ox("post", sent, { v2: true, sv: SV1, me, tries: 1, body: "이미 올라간 글" }),
+    ox("post", id20("maybe"), { v2: true, sv: SV1, me, tries: 2, body: "닿았을지 모르는 글" }),
+    ox("post", id20("oldone"), { v2: true, sv: SV1, me, tries: 1, at: NOW - 20 * DAY, body: "오래된 글" }),
+    ox("post", id20("never"), { v2: true, sv: SV1, me, body: "안 보낸 글" }),
+    ox("ack", bid, { v2: true, sv: SV1, me }),
+    ox("withdraw", gone, { v2: true, sv: SV1, me }),
+    { junk: 1 }
+  ];
+  const doc = toolbarDoc();
+  const st = memStore({ [K.cfg]: cfg, [K.outbox2]: JSON.stringify(v2) });
+  const A = makeClient(s, { store: st, doc });
+  A.ho.start();
+  await A.flush();
+  await A.ho.sync();
+  assert.equal(st.m.has(K.outbox2), false);
+  const want = "받는 사람을 골라 다시 써 주세요";
+  // 옛 글은 쓴 사람(서버 주소 지문·사감 ID)에게 묶고 연결 번호는 새 번호(전환 때 연결로 묶지 않음), 목록에서 같은 글을 찾지 못하면 기간과 상관없이 표시를 남김(감사 지적)
+  assert.deepEqual(A.t.readFailed2().map(e => [e.id, e.op, e.chk !== undefined, e.cid !== cid && ID20.test(e.cid) && e.sv === SV1 && e.sid === me, e.msg]), [
+    [id20("maybe"), "post", true, true, want], [id20("oldone"), "post", true, true, want], [id20("never"), "post", false, true, want]]);
+  assert.ok(A.log.notify.includes("예전 판에서 보내지 못한 글 4건을 '못 보낸 글'로 옮겼습니다 — 받는 사람을 골라 다시 써 주세요"));
+  assert.ok(A.log.notify.includes("이미 올라간 글 1건을 못 보낸 글에서 뺐습니다"));
+  // 확인·삭제는 새 목록으로 옮겨 보냄, 깨진 항목은 따로 보관
+  assert.deepEqual(ackRows(s).filter(r => r[0] === bid).map(r => [r[1], r[3]]), [[me, "확인"]]);
+  assert.equal(hoRows(s).find(r => r[0] === gone)[8], "취소");
+  assert.deepEqual(JSON.parse(st.m.get(K.outbox) || "[]"), []);
+  assert.equal(JSON.parse(st.m.get(K.bad)).length, 1);
+  // 목록에서 같은 글을 찾지 못한 글은 기간 안이어도 표시가 남음(목록 한도로 밀렸을 수 있음 — 감사 지적)
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  assert.match(doc.text("ho-in-body"), /글 「오래된 글」 — 받는 사람을 골라 다시 써 주세요 — 올라갔는지 확인하지 못했습니다\(목록에서 먼저 찾아보세요\)/);
+  assert.match(doc.text("ho-in-body"), /글 「닿았을지 모르는 글」 — 받는 사람을 골라 다시 써 주세요 — 올라갔는지 확인하지 못했습니다/);
+  // 같은 번호의 글이 목록에 있어도 본문이나 근무지가 다르면(고쳐 다시 보낸 원문) 빼지 않음(감사 지적)
+  for (const [label, o] of [["본문", { body: "고쳐 쓴 글" }], ["근무지", { body: "이미 올라간 글", place: "서현관" }]]) {
+    const st4 = memStore({ [K.cfg]: cfg, [K.outbox2]: JSON.stringify([ox("post", sent, { v2: true, sv: SV1, me, tries: 1, ...o })]) });
+    const A4 = makeClient(s, { store: st4 });
+    A4.ho.start();
+    await A4.flush();
+    await A4.ho.sync();
+    assert.deepEqual(A4.t.readFailed2().map(e => [e.id, e.chk !== undefined]), [[sent, true]], label);
+    assert.ok(!A4.log.notify.some(m => m.includes("이미 올라간 글")), label);
+  }
+  // 못 보낸 글이 가득 차면 글은 원본에 남기고 다음에 이어 감(확인은 옮김)
+  const full = Array.from({ length: LIM.failedPosts }, (_, i) => ({ op: "post", id: id20("f" + i), body: "b", place: "", msg: "m", at: i + 1, cid }));
+  const st2 = memStore({ [K.cfg]: cfg, [K.failed2]: JSON.stringify(full), [K.outbox2]: JSON.stringify([v2[3], v2[4]]) });
+  const A2 = makeClient(s, { store: st2 });
+  A2.net.down = true;
+  A2.ho.start();
+  await A2.flush();
+  assert.deepEqual(st2.json(K.outbox2).map(x => x.id), [id20("never")]);
+  assert.equal(A2.t.readFailed2().length, LIM.failedPosts);
+  assert.deepEqual(st2.json(K.outbox).map(x => [x.op, x.id, x.cf]), [["ack", bid, cid]]);
+  // 첫 목록 전(연결 안 됨) — 보내 본 적 있는 옛 글만 "확인하지 못함" 표시, 한 번도 안 보낸 글은 표시 없음
+  const st3 = memStore({ [K.cfg]: cfg, [K.outbox2]: JSON.stringify([v2[1], v2[3]]) });
+  const A3 = makeClient(s, { store: st3 });
+  A3.net.down = true;
+  A3.ho.start();
+  await A3.flush();
+  assert.deepEqual(A3.t.readFailed2().map(e => [e.id, e.chk !== undefined]), [[id20("maybe"), true], [id20("never"), false]]);
+});
+
+test("못 보낸 것 — 다른 연결의 글은 본문을 숨기고 [버리기]만, 확인·삭제 기록에 남은 남의 글 앞부분은 켤 때 지움", async () => {
+  const s = boot();
+  const A = makeClient(s);
+  await A.connect(s.staff[0].code);
+  const cid = A.S.cid;
+  A.store.m.set(K.failed2, JSON.stringify([
+    { op: "post", id: id20("mine"), body: "내 원문", place: "", msg: "m", at: 1, cid },
+    { op: "post", id: id20("other"), body: "남의 원문", place: "", msg: "m", at: 2, cid: OTHER_CF },
+    { op: "ack", id: "abcd1", kind: "ack", snip: "남의 글 앞부분", msg: "m", at: 3, cid }]));
+  const doc = toolbarDoc();
+  const B = makeClient(s, { store: A.store, doc });
+  B.ho.start();
+  await B.flush();
+  assert.deepEqual(B.t.readFailed2().map(e => e.snip ?? null), [null, null, ""]);
+  doc.getElementById("ho-btn").click();
+  await B.flush();
+  const ib = doc.getElementById("ho-in-body");
+  assert.match(ib.textContent, /내 원문/);
+  assert.doesNotMatch(ib.textContent, /남의 원문|남의 글 앞부분/);
+  assert.match(ib.textContent, /다른 개인 코드로 보내지 못한 것\(내용은 숨김/);
+  assert.deepEqual([doc.buttons(ib, "다시 쓰기").length, doc.buttons(ib, "버리기").length], [1, 3]);
+});
+
+test("이름을 알기 전에 연 초안 — 연결된 뒤 고치면 쓴 사람(서버·팀원 ID)을 적어 둠(제미나이)", async () => {
+  const s = boot();
+  const A = makeClient(s);
+  A.net.down = true;
+  await A.connect(s.staff[0].code);
+  assert.equal(A.S.me, null);
+  assert.equal(await A.t.openCompose(), "");
+  assert.deepEqual([A.S.draft.sv, A.S.draft.sid], ["", ""]);
+  A.net.down = false;
+  await A.ho.sync();
+  await A.flush();
+  assert.equal(A.S.me.id, s.staff[0].id);
+  A.t.editDraft({ body: "이름 모를 때 쓴 글" });
+  const d = A.store.json(K.draft);
+  assert.deepEqual([d.body, d.sv, d.sid], ["이름 모를 때 쓴 글", SV1, s.staff[0].id]);
+});
+
+test("같은 연결 번호에 남은 다른 사람의 보낼 글 — 못 보낸 글로 옮길 때 이 연결 번호를 주지 않아 본문이 보이지 않음(제미나이)", async () => {
+  const s = boot();
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  const id = id20("samecid");
+  A.store.m.set(K.outbox, JSON.stringify([{ ...ox("post", id, { cf: A.S.cid, me: s.staff[1].id, sv: SV1, body: "남의 같은 번호 글" }), att: true }]));
+  A.fire(K.outbox);
+  await A.ho.sync();
+  await A.flush();
+  assert.equal(hoRows(s).some(r => r[0] === id), false);
+  const f = A.t.readFailed2();
+  assert.deepEqual([f.length, f[0].id, f[0].msg], [1, id, OTHER_BIND]);
+  assert.match(f[0].cid, ID20);
+  assert.notEqual(f[0].cid, A.S.cid);
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  const ib = doc.getElementById("ho-in-body");
+  assert.doesNotMatch(ib.textContent, /남의 같은 번호 글/);
+  assert.equal(doc.buttons(ib, "다시 쓰기").length, 0);
+});
+
+test("확인·조치 완료 단추 — 판 3은 받는 사람만(조치 완료는 작성자도), 전체 글을 올린 뒤 온 팀원은 보기만", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const B = makeClient(s);
+  await B.connect(s.staff[1].code);
+  await B.post("전체 조치 글", { need: true });
+  s.sheet("사감").put(5, ["", "새사감", "", "", "", "사감"]);
+  s.ctx.issueCodes();
+  const late = s.sheet("사감").rowsOf(6)[3][2];
+  const acts = async code => {
+    const doc = toolbarDoc();
+    const X = makeClient(s, { doc });
+    await X.connect(code);
+    doc.getElementById("ho-btn").click();
+    await X.flush();
+    const c = boardOf(doc).cardOf("전체 조치 글");
+    return ["확인했어요", "조치 완료"].map(t => doc.buttons(c, t).length);
+  };
+  assert.deepEqual(await acts(late), [0, 0], "받는 사람이 아니면 단추 없음");
+  assert.deepEqual(await acts(s.staff[2].code), [1, 1], "받는 사람");
+  assert.deepEqual(await acts(s.staff[1].code), [0, 1], "작성자는 조치 완료만");
+});
+
+test("인증이 막히면 다른 탭도 멈춤 — 막힌 연결 번호를 적어 두어 알림을 받은 탭·새로 연 탭은 받아 둔 목록을 열지 않고, 다시 통하면 표시를 지움", async () => {
+  const s = boot();
+  const A = makeClient(s);
+  await A.connect(s.staff[0].code);
+  const T2 = makeClient(s, { store: A.store });
+  T2.net.down = true;
+  T2.ho.start();
+  await T2.flush();
+  assert.equal(T2.S.me.id, s.staff[0].id);
+  const oldCache = A.store.m.get(K.cache);
+  setSt(s, 0, "중지");
+  await A.ho.sync();
+  assert.deepEqual([A.S.me, A.S.cache, A.store.m.get(K.block), A.store.m.has(K.cache)], [null, null, A.S.cid, false]);
+  // 다른 탭 — 알림으로 멈춤(서버에 묻지 않고)
+  T2.fire(K.block);
+  assert.deepEqual([T2.S.me, T2.S.cache, T2.S.lastErr, T2.S.authBlocked], [null, null, "개인 코드를 확인하세요", A.S.cid]);
+  // 늦게 저장된 받아 둔 목록이 있어도 새로 연 탭은 열지 않고 지움
+  A.store.m.set(K.cache, oldCache);
+  const T3 = makeClient(s, { store: A.store });
+  T3.net.down = true;
+  T3.ho.start();
+  await T3.flush();
+  assert.deepEqual([T3.S.me, T3.S.cache, A.store.m.has(K.cache)], [null, null, false]);
+  // 다시 통하면 받아 두고 표시를 지움
+  setSt(s, 0, "사용");
+  await A.ho.sync();
+  assert.deepEqual([A.S.me.id, A.S.authBlocked, A.store.m.has(K.block), A.store.m.has(K.cache)], [s.staff[0].id, "", false, true]);
+  // 다른 연결 번호의 표시는 이 연결을 막지 않음
+  A.store.m.set(K.block, OTHER_CF);
+  const T4 = makeClient(s, { store: A.store });
+  T4.net.down = true;
+  T4.ho.start();
+  await T4.flush();
+  assert.equal(T4.S.me.id, s.staff[0].id);
+});
+
+test("확인 안 한 글 알림 창 — 연결 번호·켜기마다 한 번(다시 받아도 또 뜨지 않음, 껐다 켜거나 코드를 바꾸면 다시), [업무 공유 열기]", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const B = makeClient(s);
+  await B.connect(s.staff[1].code);
+  await B.post("첫 글");
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  const pop = () => doc.getElementById("ho-pop");
+  const shown = () => !!pop() && pop().classList.contains("show");
+  await A.tick(LIM.popupDelay);
+  assert.deepEqual([shown(), doc.text("ho-pop-text")], [true, "확인 안 한 글 1건"]);
+  doc.buttons(pop(), "나중에")[0].click();
+  await B.post("둘째 글");
+  await A.ho.sync();
+  await A.tick(LIM.popupDelay);
+  assert.equal(shown(), false);
+  // 껐다 켜면 다시
+  assert.equal(A.t.setEnabled(false), "껐습니다");
+  assert.equal(A.t.setEnabled(true), "켰습니다");
+  await A.flush();
+  await A.tick(LIM.popupDelay);
+  assert.deepEqual([shown(), doc.text("ho-pop-text")], [true, "확인 안 한 글 2건"]);
+  doc.buttons(pop(), "나중에")[0].click();
+  // 다른 사감 코드로 바꾸면(새 연결 번호) 다시
+  assert.equal(A.t.saveCfg({ url: URL1, code: s.staff[2].code, place: "" }), "저장했습니다");
+  await A.flush();
+  await A.tick(LIM.popupDelay);
+  assert.deepEqual([shown(), doc.text("ho-pop-text")], [true, "확인 안 한 글 2건"]);
+  doc.buttons(pop(), "업무 공유 열기")[0].click();
+  await A.flush();
+  assert.deepEqual([shown(), doc.getElementById("ho-inbox").classList.contains("show"), doc.text("ho-who")], [false, true, "박사감 · 사감"]);
+});
+
+test("코드를 바꾸면 앞사람 것은 숨기고 그 코드로 돌아오면 다시 보임 — 못 보낸 글은 그 글을 만든 연결 번호로 적고, 초안은 쓴 사람을 적음(결정 12, 제미나이)", async () => {
+  const s = boot();
+  const st = memStore();
+  const doc = toolbarDoc();
+  const A = makeClient(s, { store: st, doc });
+  const [codeA, codeB] = [s.staff[0].code, s.staff[1].code];
+  await A.connect(codeA);
+  const cidA = A.S.cid;
+  // 김사감이 끊긴 채 글을 올리고(보낼 목록) 새 초안을 씀
+  A.net.down = true;
+  await A.post("김사감 비밀 글");
+  assert.equal(await A.t.openCompose(), "");
+  A.t.editDraft({ body: "김사감 초안" });
+  A.net.down = false;
+  // 이사감 코드로 바꿈 — 김사감 글은 못 보낸 글로(김사감 연결 번호), 이사감 화면에는 내용 없이 [버리기]만
+  assert.equal(A.t.saveCfg({ url: URL1, code: codeB, place: "" }), "저장했습니다");
+  await A.flush();
+  await A.ho.sync();
+  assert.equal(A.S.me.id, s.staff[1].id);
+  assert.deepEqual(A.t.readFailed2().map(e => [e.body, e.cid, e.sid]), [["김사감 비밀 글", cidA, s.staff[0].id]]);
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  const ib = () => doc.getElementById("ho-in-body");
+  assert.doesNotMatch(ib().textContent, /김사감 비밀 글/);
+  assert.match(ib().textContent, /다른 개인 코드로 보내지 못한 것\(내용은 숨김/);
+  assert.deepEqual([doc.buttons(ib(), "다시 쓰기").length, doc.buttons(ib(), "버리기").length], [0, 1]);
+  // 이사감이 글 쓰기를 누르면 김사감 초안은 내용 없이 버릴지 물음(아니오 → 그대로 둠)
+  A.answers.push(false);
+  assert.equal(await A.t.openCompose(), "");
+  assert.match(A.log.confirm.at(-1), /^다른 개인 코드로 쓰던 글이 있습니다/);
+  assert.equal(A.S.draft, null);
+  assert.equal(st.json(K.draft).body, "김사감 초안");
+  // 김사감 코드로 돌아옴 — 연결 번호는 새로 생기지만 같은 서버·같은 사감이라 다시 보임
+  assert.equal(A.t.saveCfg({ url: URL1, code: codeA, place: "" }), "저장했습니다");
+  await A.flush();
+  await A.ho.sync();
+  const cidA2 = A.S.cid;
+  assert.notEqual(cidA2, cidA);
+  // 쓰던 초안은 묻지 않고 이어 엶(지금 연결로 옮김)
+  const n = A.log.confirm.length;
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  assert.deepEqual([A.log.confirm.length, A.S.draft.body, A.S.draft.cid, doc.getElementById("ho-c-text").value], [n, "김사감 초안", cidA2, "김사감 초안"]);
+  A.t.editDraft({ scope: "전체" });
+  assert.equal(st.json(K.draft).cid, cidA2);
+  assert.equal(await A.t.submitPost(), "");
+  await A.flush();
+  // 못 보낸 글도 다시 보이고 [다시 쓰기]
+  assert.match(ib().textContent, /김사감 비밀 글/);
+  assert.equal(doc.buttons(ib(), "다시 쓰기").length, 1);
+  // 돌아온 직후(아직 누구인지 모를 때) 보드를 열면 이어 열지 않고, 받은 뒤 [글 쓰기]를 누르면 묻지 않고 이어 씀(지금 연결로 옮김)
+  assert.equal(await A.t.openCompose(), "");
+  A.t.editDraft({ body: "두 번째 초안" });
+  assert.equal(A.t.saveCfg({ url: URL1, code: codeB, place: "" }), "저장했습니다");
+  await A.flush();
+  assert.equal(A.t.saveCfg({ url: URL1, code: codeA, place: "" }), "저장했습니다");
+  doc.getElementById("ho-btn").click();
+  assert.equal(A.S.draft, null);
+  await A.flush();
+  await A.ho.sync();
+  assert.deepEqual([A.S.me.id, A.S.draft], [s.staff[0].id, null]);
+  const m = A.log.confirm.length;
+  assert.equal(await A.t.openCompose(), "");
+  assert.deepEqual([A.log.confirm.length, A.S.draft.body, st.json(K.draft).cid], [m, "두 번째 초안", A.S.cid]);
+});
+
+test("저장 공간이 없어 초안을 메모리에만 둔 채 코드를 바꾸면 — 그 초안은 다음 사람 화면에 그리지 않음(결정 12, 제미나이)", async () => {
+  const s = boot();
+  const st = memStore();
+  const doc = toolbarDoc();
+  const A = makeClient(s, { store: st, doc });
+  await A.connect(s.staff[0].code);
+  assert.equal(await A.t.openCompose(), "");
+  st.failSet = new Set([K.draft]);
+  A.t.editDraft({ body: "저장 못 한 초안" });
+  assert.match(A.S.draftWarn, /저장하지 못했습니다/);
+  assert.equal(A.t.saveCfg({ url: URL1, code: s.staff[1].code, place: "" }), "저장했습니다");
+  await A.flush();
+  assert.deepEqual([A.S.draft, A.S.draftWarn], [null, ""]);
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  assert.equal(doc.getElementById("ho-c-text"), null);
+  assert.ok(!doc.allText().includes("저장 못 한 초안"));
+});
+
+test("인증 실패 — 받아 둔 목록이 저장 공간을 채우고 있어도 목록을 먼저 지우고 막힌 연결 번호를 적음(다른 탭이 알림을 받음, 제미나이)", async () => {
+  const s = boot();
+  const A = makeClient(s);
+  await A.connect(s.staff[0].code);
+  const st = A.store;
+  assert.ok(st.m.has(K.cache));
+  st.quota = [...st.m].reduce((n, [a, b]) => n + a.length + b.length, 0) + 10;
+  setSt(s, 0, "중지");
+  await A.ho.sync();
+  assert.deepEqual([A.S.me, st.m.has(K.cache), st.m.get(K.block)], [null, false, A.S.cid]);
+});
+
+test("연결 번호가 없는 옛 설정을 저장하지 못해도 — 이 창의 번호를 계속 써서 다시 켜기를 되풀이하지 않음(제미나이)", async () => {
+  const s = boot();
+  const A0 = makeClient(s);
+  await A0.connect(s.staff[0].code);
+  const old = JSON.parse(A0.store.m.get(K.cfg));
+  delete old.cid;
+  const st = memStore({ [K.cfg]: JSON.stringify(old) });
+  st.failSet = new Set([K.cfg]);
+  const C = makeClient(s, { store: st });
+  C.ho.start();
+  await C.flush(20);
+  const cid = C.S.cid;
+  assert.match(cid, ID20);
+  assert.equal(st.json(K.cfg).cid, undefined);
+  assert.equal(C.S.me.id, s.staff[0].id);
+  await C.ho.sync();
+  await C.flush(20);
+  assert.deepEqual([C.S.on, C.S.cid, C.S.me.id], [true, cid, s.staff[0].id]);
+  // 다른 주소·코드의 옛 설정(같은 창)에는 이 번호를 쓰지 않음
+  const other = { ...old, code: s.staff[1].code.replace(/-/g, "") };
+  st.m.set(K.cfg, JSON.stringify(other));
+  C.fire(K.cfg);
+  await C.flush(20);
+  assert.equal(C.S.on, true);
+  assert.match(C.S.cid, ID20);
+  assert.notEqual(C.S.cid, cid);
+});
+
+test("옛 판(v2)에서 옮긴 글의 첫 목록 확인은 그 글을 쓴 사람(같은 서버·같은 사감 ID)의 목록으로만 — 남의 글·다른 서버 글의 '확인 못 함' 표시는 남음(제미나이)", async () => {
+  const s = boot();
+  const A0 = makeClient(s), B0 = makeClient(s);
+  await A0.connect(s.staff[0].code);
+  await B0.connect(s.staff[1].code);
+  // 둘 다 서버에 올라가 A의 목록에 보이는 글 — 내 글만 빼고, 남의 글(같은 글이 내 목록에 보여도)은 표시를 남김
+  const mid = await A0.post("내 옛 글"), tid = await B0.post("남의 옛 글");
+  await A0.ho.sync();
+  const placeOf = id => A0.S.cache.items.find(i => i.id === id).place;
+  const v2 = [
+    ox("post", mid, { v2: true, sv: SV1, me: s.staff[0].id, tries: 1, body: "내 옛 글", place: placeOf(mid) }),
+    ox("post", tid, { v2: true, sv: SV1, me: s.staff[1].id, tries: 1, body: "남의 옛 글", place: placeOf(tid) }),
+    ox("post", id20("othersv"), { v2: true, sv: SV2, me: s.staff[0].id, tries: 1, body: "다른 서버 옛 글" })];
+  const st = memStore({ [K.cfg]: A0.store.m.get(K.cfg), [K.outbox2]: JSON.stringify(v2) });
+  const A = makeClient(s, { store: st });
+  A.ho.start();
+  await A.flush();
+  await A.ho.sync();
+  assert.deepEqual(A.t.readFailed2().map(e => [e.id, e.chk !== undefined]), [[tid, true], [id20("othersv"), true]]);
+  assert.ok(A.log.notify.includes("이미 올라간 글 1건을 못 보낸 글에서 뺐습니다"));
+});
+
+test("카드 상세의 더함 줄 — 더한 사람이 나중에 중지돼도 ID가 아니라 이름(제미나이)", async () => {
+  const s = boot(["김사감", "이사감", ["박교사", "교사"]]);
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  const id = await A.post("더한 글", { scope: "직접", pick: [s.staff[1].id] });
+  assert.equal(s.call({ op: "addto", code: s.staff[0].code, data: { id, req: "REQ00000001", ids: [s.staff[2].id] } }).ok, true);
+  setSt(s, 2, "중지");
+  await A.ho.sync();
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  const { cardOf } = boardOf(doc);
+  doc.byClass(cardOf("더한 글"), "ho-cmain")[0].click();
+  const det = doc.byClass(cardOf("더한 글"), "ho-det")[0].kids.map(k => k.textContent);
+  assert.ok(det.includes("박교사 — 중지"), det.join("|"));
+  assert.ok(det.some(t => / 더함: 박교사$/.test(t)), det.join("|"));
+});
+
+// ── 감사실장 final(2차) 지적 — 앱 ──
+
+// 시트에서 코드 주인을 바꿈 — 그 코드를 가진 줄은 코드를 비우고 j번 사감 줄에 적음
+function giveCode(s, code, j) {
+  const sh = s.sheet("사감"), rows = sh.rowsOf(6);
+  rows.forEach((r, i) => { if (r[2] === code) sh.put(i + 2, [r[0], r[1], "", r[3], r[4], r[5]]); });
+  const r = sh.rowsOf(6)[j];
+  sh.put(j + 2, [r[0], r[1], code, r[3], r[4], r[5]]);
+}
+// 여러 번 이어지는 동기화(주인 바뀜 → 다시 켜기 → 새 주인 확인 → 남은 항목 정리)를 끝까지
+async function settle(C) { for (let i = 0; i < 3; i++) { await C.ho.sync(); await C.flush(20); } }
+
+test("코드 주인이 바뀜(시트) — 보낼 글은 쓴 사람(who)이 달라 서버가 쓰지 않고, 목록으로 새 주인을 알면 연결 번호를 새로 만들어 앞사람의 받은 글·초안·못 보낸 글을 숨김, 그 사람이 돌아오면 다시 보임(감사실장 final 2차)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const st = memStore();
+  const doc = toolbarDoc();
+  const A = makeClient(s, { store: st, doc });
+  const code = s.staff[0].code;
+  await A.connect(code);
+  const cid0 = A.S.cid;
+  assert.equal(st.json(K.cfg).sid, s.staff[0].id);
+  // 박사감이 김사감에게만 보낸 글
+  const C = makeClient(s);
+  await C.connect(s.staff[2].code);
+  await C.post("김사감에게만", { scope: "직접", pick: [s.staff[0].id] });
+  await A.ho.sync();
+  assert.ok(A.S.cache.items.some(i => i.body === "김사감에게만"));
+  // 김사감이 끊긴 채 직접 글을 올리고(보낼 목록), 못 보낸 글 하나가 있고, 새 초안을 쓰는 중
+  A.net.down = true;
+  const pid = await A.post("김사감이 박사감에게", { scope: "직접", pick: [s.staff[2].id] });
+  const kf = id20("kimfail");
+  st.set(K.failed2, JSON.stringify([{ op: "post", id: kf, body: "김사감 못 보낸 원문", place: "", msg: "m", at: 1, oid: "p:" + kf, sv: SV1, sid: s.staff[0].id, cid: cid0 }]));
+  assert.equal(await A.t.openCompose(), "");
+  A.t.editDraft({ body: "김사감 쓰는 중" });
+  A.net.down = false;
+  // 운영자가 시트에서 그 코드를 이사감에게 줌
+  giveCode(s, code, 1);
+  await settle(A);
+  // 보낼 글은 쓴 사람(김사감)과 지금 코드 주인(이사감)이 달라 서버가 쓰지 않음
+  const posts = A.net.calls.filter(c => c.op === "post");
+  assert.ok(posts.length >= 1);
+  assert.ok(posts.every(c => c.req.who === s.staff[0].id));
+  assert.equal(hoRows(s).some(r => r[0] === pid), false);
+  // 새 주인을 알면 연결 번호를 새로 만들고 이사감으로 다시 켬
+  assert.equal(A.S.me.id, s.staff[1].id);
+  assert.notEqual(A.S.cid, cid0);
+  assert.deepEqual([st.json(K.cfg).cid, st.json(K.cfg).sid], [A.S.cid, s.staff[1].id]);
+  // 김사감 글은 다른 사감용으로 못 보낸 글로(김사감에게 묶임), 쓰던 초안은 저장하고 내림
+  assert.equal(A.t.peekOutbox().length, 0);
+  assert.deepEqual(A.t.readFailed2().map(e => [e.id, e.sid]), [[kf, s.staff[0].id], [pid, s.staff[0].id]]);
+  assert.equal(A.S.draft, null);
+  assert.deepEqual([st.json(K.draft).body, st.json(K.draft).sid], ["김사감 쓰는 중", s.staff[0].id]);
+  // 이사감 화면·저장소 — 김사감의 받은 글·못 보낸 글·초안 내용이 없음
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  for (const t of ["김사감에게만", "김사감 못 보낸 원문", "김사감이 박사감에게", "김사감 쓰는 중"]) assert.ok(!doc.allText().includes(t), t);
+  assert.ok(!st.m.get(K.cache).includes("김사감에게만"));
+  // 운영자가 코드를 김사감에게 되돌리면 — 다시 새 연결 번호로 김사감, 앞의 것이 다시 보임
+  const cid1 = A.S.cid;
+  giveCode(s, code, 0);
+  await settle(A);
+  assert.equal(A.S.me.id, s.staff[0].id);
+  assert.notEqual(A.S.cid, cid1);
+  assert.ok(A.S.cache.items.some(i => i.body === "김사감에게만"));
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  assert.equal(A.S.draft.body, "김사감 쓰는 중");
+  // 쓰던 글의 쓴 사람이 지금 사람과 다르면(주인이 바뀐 직후) 올리지 않음
+  A.t.editDraft({ scope: "전체" });
+  A.S.draft.sid = s.staff[2].id;
+  assert.equal(await A.t.submitPost(), "다른 사감으로 쓰던 글이라 올리지 않았습니다 — 글 쓰기를 닫고 다시 열어 주세요");
+  A.S.draft.sid = s.staff[0].id;
+  assert.equal(await A.t.submitPost(), "");
+  await A.flush();
+  // 김사감의 못 보낸 글도 다시 보임
+  assert.match(doc.text("ho-in-body"), /김사감 못 보낸 원문/);
+});
+
+test("코드 주인이 바뀐 것을 다른 응답(파일 목록)으로 먼저 알면 — 붙잡혀 있던 앞사람 목록 요청은 끊고 그 응답을 받아 두지 않음(감사실장 final 2차)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s);
+  const code = s.staff[0].code;
+  await A.connect(code);
+  const C = makeClient(s);
+  await C.connect(s.staff[2].code);
+  await C.post("김사감에게만", { scope: "직접", pick: [s.staff[0].id] });
+  // 목록 요청을 붙잡음 — 서버는 김사감 것으로 처리해 둠
+  const g = deferred();
+  A.net.gate = g;
+  A.net.raw = req => (req.op === "list" ? { status: 200, text: s.callRaw(JSON.stringify(req)) } : null);
+  const p = A.ho.sync();
+  await A.flush(20);
+  const lc = A.net.calls.at(-1);
+  assert.equal(lc.op, "list");
+  A.net.raw = null;
+  A.net.gate = null;
+  giveCode(s, code, 1);
+  await A.t.filesLoad(false);
+  await A.flush(20);
+  assert.equal(lc.o.signal.aborted, true);
+  g.resolve();
+  await p;
+  await settle(A);
+  assert.equal(A.S.me.id, s.staff[1].id);
+  assert.equal(A.S.cache.items.some(i => i.body === "김사감에게만"), false);
+  assert.ok(!A.store.m.get(K.cache).includes("김사감에게만"));
+});
+
+test("다른 창의 인증 실패 표시 — 그 전에 시작한 목록 요청이 성공으로 와도 표시를 지우지 않고 이 창도 멈춤, 저장소 알림은 바뀐 값으로 판단(감사실장 final 2차)", async () => {
+  const s = boot();
+  const A = makeClient(s);
+  await A.connect(s.staff[0].code);
+  const T2 = makeClient(s, { store: A.store });
+  T2.ho.start();
+  await T2.flush(20);
+  assert.equal(T2.S.me.id, s.staff[0].id);
+  // T2의 목록 요청 — 서버는 막히기 전에 성공으로 처리, 응답은 붙잡음
+  const g = deferred();
+  T2.net.gate = g;
+  T2.net.raw = req => (req.op === "list" ? { status: 200, text: s.callRaw(JSON.stringify(req)) } : null);
+  const p = T2.ho.sync();
+  await T2.flush(20);
+  assert.equal(T2.net.calls.at(-1).op, "list");
+  T2.net.raw = null;
+  T2.net.gate = null;
+  // A가 인증 실패를 받아 막힌 연결 번호를 적음(T2에는 알림이 아직 안 감)
+  setSt(s, 0, "중지");
+  await A.ho.sync();
+  assert.equal(A.store.m.get(K.block), T2.S.cid);
+  g.resolve();
+  await p;
+  await T2.flush(20);
+  assert.deepEqual([T2.S.me, T2.S.cache, T2.S.authBlocked, A.store.m.get(K.block), A.store.m.has(K.cache)], [null, null, T2.S.cid, T2.S.cid, false]);
+  // 다시 통하면 막힌 뒤 시작한 요청의 성공이 표시를 지움
+  setSt(s, 0, "사용");
+  await A.ho.sync();
+  assert.equal(A.store.m.has(K.block), false);
+  // 저장소 알림은 실린 값으로 판단 — 알림을 처리할 때 이미 지워졌어도 멈춤
+  const T3 = makeClient(s, { store: A.store });
+  T3.ho.start();
+  await T3.flush(20);
+  assert.equal(T3.S.me.id, s.staff[0].id);
+  T3.fire(K.block, T3.S.cid);
+  assert.deepEqual([T3.S.me, T3.S.authBlocked], [null, T3.S.cid]);
+});
+
+test("인증 실패를 알리는 저장소 표시를 쓰지 못해도 — 탭 사이 방송으로 다른 창이 멈춤, 둘 다 못 하면 창을 닫아 달라고 알림, 끈 창은 방송을 닫음(감사실장 final 2차)", async () => {
+  const s = boot();
+  const bus = bcBus();
+  const A = makeClient(s, { bus });
+  await A.connect(s.staff[0].code);
+  const T2 = makeClient(s, { store: A.store, bus });
+  T2.ho.start();
+  await T2.flush(20);
+  assert.equal(T2.S.me.id, s.staff[0].id);
+  assert.equal(bus.chans.size, 2);
+  A.store.failSet = new Set([K.block]);
+  setSt(s, 0, "중지");
+  await A.ho.sync();
+  await T2.flush(20);
+  assert.equal(A.store.m.has(K.block), false);
+  assert.deepEqual(bus.sent.at(0), { t: "block", cid: A.S.cid });
+  assert.deepEqual([T2.S.me, T2.S.cache, T2.S.authBlocked], [null, null, T2.S.cid]);
+  assert.ok(!A.log.notify.some(m => m.startsWith("다른 창에 알리지 못했습니다")));
+  // 다른 연결 번호의 방송은 무시
+  A.store.failSet = null;
+  setSt(s, 0, "사용");
+  await A.ho.sync();
+  assert.equal(A.S.me.id, s.staff[0].id);
+  const ch = bus.make("handover");
+  ch.postMessage({ t: "block", cid: OTHER_CF });
+  await A.flush(20);
+  assert.equal(A.S.me.id, s.staff[0].id);
+  ch.close();
+  // 끈 창은 방송 채널을 닫음
+  assert.equal(A.t.setEnabled(false), "껐습니다");
+  assert.equal([...bus.chans].filter(c => !c.closed).length, 1);
+  // 방송도 없는 브라우저에서 표시까지 못 쓰면 알림
+  const s2 = boot();
+  const B = makeClient(s2, { bc: null });
+  await B.connect(s2.staff[0].code);
+  B.store.failSet = new Set([K.block]);
+  setSt(s2, 0, "중지");
+  await B.ho.sync();
+  assert.ok(B.log.notify.includes("다른 창에 알리지 못했습니다 — 관리일지 창이 여럿이면 모두 닫았다가 다시 열어 주세요"));
+  // 브라우저 환경 — 방송이 있으면 채널을 만들고, 없으면 null
+  class BC { constructor(n) { this.n = n; } }
+  assert.equal(H.browserEnv({}).bc, null);
+  assert.equal(H.browserEnv({ BroadcastChannel: BC }).bc("handover").n, "handover");
+});
+
+test("옛 기록(v1)의 확인·삭제 조각(남의 글 앞부분)은 지우지 못해도 그리지 않고, 다음 동기화에 다시 지움(감사실장 final 2차)", async () => {
+  const s = boot();
+  const doc = toolbarDoc();
+  const v1 = [{ op: "ack", id: "abcd1", snip: "남의 글 앞부분", msg: "m" }, { op: "withdraw", id: "abcd2", snip: "지운 글 앞부분", msg: "m" }, { op: "post", id: "abcd3", snip: "내 글 앞부분", msg: "m" }];
+  const st = memStore({ [K.failed]: JSON.stringify(v1) });
+  st.failSet = new Set([K.failed]);
+  const A = makeClient(s, { store: st, doc });
+  await A.connect(s.staff[0].code);
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  const t = doc.text("ho-in-body");
+  assert.ok(t.includes("내 글 앞부분"));
+  assert.ok(!t.includes("남의 글 앞부분"));
+  assert.ok(!t.includes("지운 글 앞부분"));
+  assert.ok(st.m.get(K.failed).includes("남의 글 앞부분"));
+  st.failSet = null;
+  await A.ho.sync();
+  assert.deepEqual(st.json(K.failed).map(x => x.snip), ["", "", "내 글 앞부분"]);
+});
+
+test("저장하지 못한 초안을 둔 채 코드를 바꾸면 — 쓴 사람에게 묶어 메모리에 두고, 자리가 나면 저장, 그 사람이 돌아오면 이어 씀(감사실장 final 2차)", async () => {
+  const s = boot();
+  const st = memStore();
+  const doc = toolbarDoc();
+  const A = makeClient(s, { store: st, doc });
+  const [codeA, codeB] = [s.staff[0].code, s.staff[1].code];
+  await A.connect(codeA);
+  assert.equal(await A.t.openCompose(), "");
+  st.failSet = new Set([K.draft]);
+  A.t.editDraft({ body: "저장 못 한 마지막 문장" });
+  assert.match(A.S.draftWarn, /저장하지 못했습니다/);
+  assert.equal(A.t.saveCfg({ url: URL1, code: codeB, place: "" }), "저장했습니다");
+  await A.flush(20);
+  assert.deepEqual([A.S.draft, A.S.held && A.S.held.body], [null, "저장 못 한 마지막 문장"]);
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  assert.ok(!doc.allText().includes("저장 못 한 마지막 문장"));
+  // 자리가 나면(다음 동기화) 저장 — 쓴 사람(김사감)에게 묶인 채, 이사감에게는 보이지 않음
+  st.failSet = null;
+  await settle(A);
+  assert.equal(A.S.me.id, s.staff[1].id);
+  assert.deepEqual([A.S.held, st.json(K.draft).body, st.json(K.draft).sid], [null, "저장 못 한 마지막 문장", s.staff[0].id]);
+  assert.ok(!doc.allText().includes("저장 못 한 마지막 문장"));
+  // 김사감으로 돌아오면 묻지 않고 이어 씀
+  assert.equal(A.t.saveCfg({ url: URL1, code: codeA, place: "" }), "저장했습니다");
+  await settle(A);
+  const n = A.log.confirm.length;
+  assert.equal(await A.t.openCompose(), "");
+  assert.deepEqual([A.log.confirm.length, A.S.draft.body], [n, "저장 못 한 마지막 문장"]);
+  // 저장 칸이 끝내 막혀 있어도 그 사람이 돌아오면 메모리에서 이어 씀
+  st.failSet = new Set([K.draft]);
+  A.t.editDraft({ body: "두 번째 저장 못 한 글" });
+  assert.equal(A.t.saveCfg({ url: URL1, code: codeB, place: "" }), "저장했습니다");
+  await settle(A);
+  assert.equal(A.S.held.body, "두 번째 저장 못 한 글");
+  assert.equal(A.t.saveCfg({ url: URL1, code: codeA, place: "" }), "저장했습니다");
+  await settle(A);
+  assert.equal(await A.t.openCompose(), "");
+  assert.deepEqual([A.S.draft.body, A.S.held], ["두 번째 저장 못 한 글", null]);
+});
+
+test("자주 쓰는 문장을 본문 중간에 넣을 때 — 고른 자리 밖의 본문은 그대로, 자리가 모자라면 넣을 문장만 줄이고, 한 글자도 못 넣으면 넣지 않고 알림(감사실장 final 2차)", async () => {
+  const s = boot();
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  doc.getElementById("ho-c-open").click();
+  await A.flush();
+  const ph = () => doc.getElementById("ho-c-ph");
+  const ta = doc.getElementById("ho-c-text");
+  const full = "첫" + "가".repeat(LIM.body - 2) + "끝";
+  A.t.editDraft({ body: full });
+  ta.fire("focus");
+  ta.selectionStart = ta.selectionEnd = 1;
+  doc.buttons(ph(), "순찰")[0].click();
+  doc.buttons(ph(), "순찰 이상 없음")[0].click();
+  assert.equal(A.S.draft.body, full);
+  assert.equal(A.S.cmsg, "본문이 2000자라 문장을 더 넣을 수 없습니다");
+  // 두 글자를 골라 바꾸면 두 글자만큼만 들어감(끝은 그대로)
+  ta.selectionStart = 1;
+  ta.selectionEnd = 3;
+  doc.buttons(ph(), "순찰 이상 없음")[0].click();
+  assert.equal(A.S.draft.body, "첫순찰" + "가".repeat(LIM.body - 4) + "끝");
+  assert.equal(A.store.json(K.draft).body, A.S.draft.body);
+});
+
+test("옛 판(v2) 옮기기 — 목적지에 같은 번호가 있어도 쓴 사람이 다르면 옮긴 것으로 보지 않음(글은 원본에 남기고, 확인은 못 보낸 글로)(감사실장 final 2차)", async () => {
+  const s = boot();
+  const A0 = makeClient(s);
+  await A0.connect(s.staff[0].code);
+  const cfg = A0.store.m.get(K.cfg), cid = A0.S.cid, me = s.staff[0].id, other = s.staff[1].id;
+  const pid = id20("dupv2"), aid = "dupack1";
+  const f0 = { op: "post", id: pid, body: "남의 같은 번호 글", place: "", msg: "m", at: 1, oid: "v2:p:" + pid, sv: SV1, sid: other, cid: OTHER_CF };
+  const y0 = ox("ack", aid, { cf: cid, me: other, sv: SV1 });
+  const v2 = [ox("post", pid, { v2: true, sv: SV1, me, body: "내 옛 글" }), ox("ack", aid, { v2: true, sv: SV1, me })];
+  const st = memStore({ [K.cfg]: cfg, [K.failed2]: JSON.stringify([f0]), [K.outbox]: JSON.stringify([y0]), [K.outbox2]: JSON.stringify(v2) });
+  const A = makeClient(s, { store: st });
+  A.net.down = true;
+  A.ho.start();
+  await A.flush(20);
+  assert.deepEqual(st.json(K.outbox2).map(x => x.id), [pid]);
+  assert.deepEqual(A.t.readFailed2().map(e => [e.oid, e.sid]), [["v2:p:" + pid, other], ["v2:a:" + aid + ":ack", me]]);
+  assert.deepEqual(A.t.peekOutbox().map(x => [x.oid, x.me]), [["a:" + aid + ":ack", other]]);
+});
+
+test("옛 판(v2) 글이 못 보낸 글이 가득 차 원본에 남으면 — 보드에 남은 수 한 줄, 하나를 버리면 옮기고, 다른 창이 자리를 내도 다음 동기화에 옮김(결정 14)", async () => {
+  const s = boot();
+  const doc = toolbarDoc();
+  const A0 = makeClient(s);
+  await A0.connect(s.staff[0].code);
+  const cfg = A0.store.m.get(K.cfg), cid = A0.S.cid, me = s.staff[0].id;
+  const full = Array.from({ length: LIM.failedPosts }, (_, i) => ({ op: "post", id: id20("f" + i), body: "b" + i, place: "", msg: "m", at: i + 1, cid }));
+  const v2 = [ox("post", id20("left1"), { v2: true, sv: SV1, me, body: "남은 옛 글 1" }), ox("post", id20("left2"), { v2: true, sv: SV1, me, body: "남은 옛 글 2" })];
+  const st = memStore({ [K.cfg]: cfg, [K.failed2]: JSON.stringify(full), [K.outbox2]: JSON.stringify(v2) });
+  const A = makeClient(s, { store: st, doc });
+  A.ho.start();
+  await A.flush(20);
+  await A.ho.sync();
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  assert.match(doc.text("ho-in-body"), /옛 판 글 2건이 더 있습니다 — 하나를 버리면 옮깁니다/);
+  assert.equal(await A.t.dropFailed(full[0].id, full[0].at), true);
+  A.t.renderInbox();
+  assert.match(doc.text("ho-in-body"), /옛 판 글 1건이 더 있습니다/);
+  assert.ok(A.t.readFailed2().some(e => e.id === id20("left1")));
+  // 다른 창이 자리를 냄(저장소에서 바로 지움) — 다음 동기화에 옮기고 줄이 사라짐
+  st.set(K.failed2, JSON.stringify(A.t.readFailed2().filter(e => e.id !== full[1].id)));
+  await A.ho.sync();
+  A.t.renderInbox();
+  assert.equal(st.m.has(K.outbox2), false);
+  assert.doesNotMatch(doc.text("ho-in-body"), /옛 판 글/);
+  assert.ok(A.t.readFailed2().some(e => e.id === id20("left2")));
+});
+
+test("처음 확인한 사감 — 그 연결에서 그 전에 저장한 초안에 쓴 사람을 적음(고치지 않아도), 설정에 적은 사감 ID는 근무지 변경·껐다 켜기에도 그대로, 코드를 바꿨다 돌아오면 이어 씀(감사실장 final 2차)", async () => {
+  const s = boot();
+  const A0 = makeClient(s);
+  await A0.connect(s.staff[0].code);
+  const { sid, ...c0 } = JSON.parse(A0.store.m.get(K.cfg));
+  assert.equal(sid, s.staff[0].id);
+  const d = { id: id20("predraft"), body: "연결 전에 쓴 초안", place: "", scope: "", pick: [], urgent: false, need: false, from: null, cid: c0.cid };
+  const st = memStore({ [K.cfg]: JSON.stringify(c0), [K.draft]: JSON.stringify(d) });
+  const A = makeClient(s, { store: st });
+  A.ho.start();
+  await settle(A);
+  assert.deepEqual([st.json(K.draft).sv, st.json(K.draft).sid, st.json(K.cfg).sid], [SV1, s.staff[0].id, s.staff[0].id]);
+  assert.equal(A.t.saveCfg({ url: URL1, code: "", place: "서현관" }), "저장했습니다");
+  assert.equal(st.json(K.cfg).sid, s.staff[0].id);
+  assert.equal(A.t.setEnabled(false), "껐습니다");
+  assert.equal(A.t.setEnabled(true), "켰습니다");
+  assert.equal(st.json(K.cfg).sid, s.staff[0].id);
+  // 이사감으로 바꿨다 돌아오면 묻지 않고 이어 씀
+  assert.equal(A.t.saveCfg({ url: URL1, code: s.staff[1].code, place: "" }), "저장했습니다");
+  assert.equal(st.json(K.cfg).sid, "");
+  await settle(A);
+  assert.equal(A.t.saveCfg({ url: URL1, code: s.staff[0].code, place: "" }), "저장했습니다");
+  await settle(A);
+  const n = A.log.confirm.length;
+  assert.equal(await A.t.openCompose(), "");
+  assert.deepEqual([A.log.confirm.length, A.S.draft.body], [n, "연결 전에 쓴 초안"]);
+  // 설정의 사감 ID는 연결 번호가 있고 모양이 맞을 때만
+  assert.equal(P.parseCfg(JSON.stringify({ url: URL1, code: "ABCDEFGH2345", cid: OTHER_CF, sid: "S01" })).sid, "S01");
+  for (const [cid, sd] of [["", "S01"], [OTHER_CF, "X1"], [OTHER_CF, 5]]) assert.equal(P.parseCfg(JSON.stringify({ url: URL1, code: "ABCDEFGH2345", cid, sid: sd })).sid, "", String(sd));
+});
+
+test("올린 글로 미조치가 한도(150)를 넘으면 — 받아 둔 목록에 '미조치 글이 더 있습니다'를 켜고 다음 목록이 확정(감사실장 final 2차)", async () => {
+  const s = boot();
+  const A = makeClient(s);
+  await A.connect(s.staff[0].code);
+  const old = Array.from({ length: LIM.openMax }, (_, i) => ({ id: id20("open" + i), at: stamp(NOW - (i + 1) * 60000), date: "2026-11-25", time: "09:00", place: "",
+    sid: s.staff[1].id, name: "이사감", body: "미조치 " + i, v: 3, bad: false, scope: "사감", urgent: false, need: true,
+    to: [{ id: s.staff[0].id, name: "김사감", on: true }], adds: [], acks: [], done: null }));
+  A.S.cache.items = old;
+  A.S.cache.openMore = false;
+  A.net.raw = req => (req.op === "list" ? { status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "busy" }) } : null);
+  await A.post("새 조치 필요 글", { need: true });
+  await A.ho.sync();
+  assert.equal(A.S.cache.openMore, true);
+  assert.equal(A.S.cache.items.filter(P.isOpen).length, LIM.openMax);
+  assert.ok(A.S.cache.items.some(i => i.body === "새 조치 필요 글"));
+  assert.equal(A.store.json(K.cache).openMore, true);
+  A.net.raw = null;
+  await A.ho.sync();
+  assert.equal(A.S.cache.openMore, false);
+});
+
+test("올리기·조치 완료 응답 — 확정 기록이 빠지면 보낼 목록에 남기고 다시, 지워진 글(gone)이면 화면에 만들어 넣지 않고 받아 둔 목록에서도 뺌(감사실장 final 2차)", async () => {
+  const s = boot();
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const me = { id: s.staff[0].id, name: "김사감", team: "사감" };
+  const busy = { status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "busy" }) };
+  // (1) 확정 기록 없는 성공 응답 — 받지 않고 남김
+  A.net.raw = req => (req.op === "post" ? { status: 200, text: JSON.stringify({ proto: 3, ok: true, me }) } : null);
+  const id = await A.post("응답 모양 시험");
+  await A.ho.sync();
+  assert.deepEqual(A.t.peekOutbox().map(x => x.id), [id]);
+  assert.equal(A.S.cache.items.some(i => i.id === id), false);
+  A.net.raw = null;
+  await A.ho.sync();
+  assert.equal(A.t.peekOutbox().length, 0);
+  assert.ok(A.S.cache.items.some(i => i.id === id));
+  // (2) 이미 지워진 글을 다시 보냄(응답을 잃은 재전송) — gone, 받아 둔 목록에 만들어 넣지 않음
+  A.net.down = true;
+  const id2 = await A.post("지울 글");
+  const x2 = A.t.peekOutbox().find(x => x.id === id2);
+  A.net.down = false;
+  await A.ho.sync();
+  assert.equal(await A.t.withdraw(id2), "");
+  await A.ho.sync();
+  assert.equal(hoRows(s).find(r => r[0] === id2)[8], "취소");
+  A.net.raw = req => (req.op === "list" ? busy : null);
+  A.store.m.set(K.outbox, JSON.stringify([{ ...x2, att: true }]));
+  await A.ho.sync();
+  assert.equal(A.t.peekOutbox().length, 0);
+  assert.equal(A.S.cache.items.some(i => i.id === id2), false);
+  assert.equal(A.t.view().some(i => i.id === id2), false);
+  A.net.raw = null;
+  // (3) 조치 완료 — 확정 기록이 빠지면 남기고, 지워진 글이면 받아 둔 목록에서 뺌
+  const id3 = await B.post("조치할 글", { need: true });
+  await A.ho.sync();
+  A.net.raw = req => (req.op === "ack" ? { status: 200, text: JSON.stringify({ proto: 3, ok: true, me }) } : req.op === "list" ? busy : null);
+  assert.equal(await A.t.ack(id3, "done", "처리함"), "");
+  await A.ho.sync();
+  assert.deepEqual(A.t.peekOutbox().map(x => x.oid), ["a:" + id3 + ":done"]);
+  A.net.raw = req => (req.op === "list" ? busy : null);
+  assert.equal(await B.t.withdraw(id3), "");
+  await B.ho.sync();
+  await A.ho.sync();
+  assert.equal(A.t.peekOutbox().length, 0);
+  assert.equal(A.S.cache.items.some(i => i.id === id3), false);
+  assert.equal(ackRows(s).some(r => r[0] === id3), false);
+});
+
+test("받는 사람 더하기 — 그사이 지워진 글이면 더했다고 하지 않고 카드를 뺌, 코드 주인이 바뀌었으면 서버가 더하지 않음(감사실장 final 2차)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s);
+  await A.connect(s.staff[0].code);
+  const id = await A.post("더할 글", { scope: "직접", pick: [s.staff[1].id] });
+  await A.ho.sync();
+  // 다른 창(같은 사감)에서 지움
+  const T2 = makeClient(s);
+  await T2.connect(s.staff[0].code);
+  assert.equal(await T2.t.withdraw(id), "");
+  await T2.ho.sync();
+  A.t.openAdd(id);
+  A.t.toggleAdd(s.staff[2].id);
+  assert.equal(await A.t.addTo(), "지워진 글이라 받는 사람을 더하지 않았습니다");
+  assert.ok(!A.log.notify.includes("받는 사람을 더했습니다"));
+  assert.deepEqual([A.S.add, A.S.cache.items.some(i => i.id === id)], [null, false]);
+  // 코드 주인이 바뀜 — 더하지 않고 목록으로 새 주인을 확인
+  const id2 = await A.post("둘째 더할 글", { scope: "직접", pick: [s.staff[1].id] });
+  await A.ho.sync();
+  A.t.openAdd(id2);
+  A.t.toggleAdd(s.staff[2].id);
+  giveCode(s, s.staff[0].code, 1);
+  assert.equal(await A.t.addTo(), "개인 코드의 주인이 바뀌었습니다 — 목록을 다시 받습니다");
+  assert.equal(A.net.calls.filter(c => c.op === "addto").at(-1).req.who, s.staff[0].id);
+  assert.equal(ackRows(s).some(r => r[0] === id2 && r[3] === "더함"), false);
+  await settle(A);
+  assert.equal(A.S.me.id, s.staff[1].id);
+});
+
+test("글 쓰기 요청(올리기·확인·조치 완료·삭제·더하기)은 그 항목을 만든 사감 ID(who)를 함께 보내고, 목록·파일은 보내지 않음 — 주인이 바뀐 뒤의 확인은 서버가 쓰지 않고 그 사람의 못 보낸 글로(감사실장 final 2차)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await B.post("확인할 글", { need: true });
+  await A.ho.sync();
+  assert.equal(await A.t.ack(id, "ack"), "");
+  await A.ho.sync();
+  assert.equal(await A.t.ack(id, "done", "처리"), "");
+  await A.ho.sync();
+  const mine = await A.post("내 글", { scope: "직접", pick: [s.staff[1].id] });
+  await A.ho.sync();
+  A.t.openAdd(mine);
+  A.t.toggleAdd(s.staff[2].id);
+  assert.equal(await A.t.addTo(), "");
+  assert.equal(await A.t.withdraw(mine), "");
+  await A.ho.sync();
+  await A.t.filesLoad(false);
+  const w = A.net.calls.filter(c => ["post", "ack", "withdraw", "addto"].includes(c.op));
+  assert.deepEqual([...new Set(w.map(c => c.op))].sort(), ["ack", "addto", "post", "withdraw"]);
+  assert.ok(w.every(c => c.req.who === s.staff[0].id));
+  assert.ok(A.net.calls.filter(c => ["list", "files"].includes(c.op)).every(c => !("who" in c.req)));
+  // 코드 주인이 바뀐 뒤 보내지는 확인 — 서버가 쓰지 않고, 새 주인 확인 뒤 김사감의 못 보낸 글로
+  const id2 = await B.post("두 번째 글");
+  await A.ho.sync();
+  A.net.down = true;
+  assert.equal(await A.t.ack(id2, "ack"), "");
+  A.net.down = false;
+  giveCode(s, s.staff[0].code, 2);
+  await settle(A);
+  assert.equal(ackRows(s).some(r => r[0] === id2), false);
+  assert.equal(A.S.me.id, s.staff[2].id);
+  assert.deepEqual(A.t.readFailed2().map(e => [e.op, e.id, e.sid]), [["ack", id2, s.staff[0].id]]);
+});
+
+test("인증이 풀리면 — 떠 있던 '확인 안 한 글' 알림을 닫고, 글 쓰기 중에도 거르기 단추의 숫자를 새로 씀(감사실장 final 2차)", async () => {
+  const s = boot();
+  const B = makeClient(s);
+  await B.connect(s.staff[1].code);
+  await B.post("첫 글");
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  await A.tick(LIM.popupDelay);
+  const pop = () => doc.getElementById("ho-pop");
+  assert.equal(pop().classList.contains("show"), true);
+  setSt(s, 0, "중지");
+  await A.ho.sync();
+  assert.equal(pop().classList.contains("show"), false);
+  setSt(s, 0, "사용");
+  await A.ho.sync();
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  assert.equal(await A.t.openCompose(), "");
+  assert.equal(doc.text("ho-f-me"), "나에게 1");
+  A.fire(K.block, A.S.cid);
+  assert.equal(doc.text("ho-f-me"), "나에게");
+});
+
+test("옛 판 옮기기가 보낼 목록 잠금을 기다리는 사이 코드를 바꾸면 — 그 옮기기는 하지 않고 새 연결이 새 번호로 옮김(감사실장 final 2차)", async () => {
+  const s = boot();
+  const A0 = makeClient(s);
+  await A0.connect(s.staff[0].code);
+  const cfg = A0.store.m.get(K.cfg);
+  const st = memStore({ [K.cfg]: cfg, [K.outbox2]: JSON.stringify([ox("ack", "abcd1", { v2: true, sv: SV1, me: s.staff[0].id })]) });
+  const L = mutex();
+  const A = makeClient(s, { store: st, locks: L });
+  A.net.down = true;
+  const rel = L.hold("handover-outbox");
+  A.ho.start();
+  await A.flush(20);
+  const cid1 = A.S.cid;
+  assert.equal(st.m.has(K.outbox2), true);
+  assert.equal(A.t.saveCfg({ url: URL1, code: s.staff[1].code, place: "" }), "저장했습니다");
+  await A.flush(20);
+  const cid2 = A.S.cid;
+  assert.notEqual(cid2, cid1);
+  rel();
+  await A.flush(40);
+  assert.equal(st.m.has(K.outbox2), false);
+  assert.deepEqual(st.json(K.outbox).map(x => [x.oid, x.cf]), [["a:abcd1:ack", cid2]]);
+});
+
+test("옛 초안(v1) 옮기기 — 다른 창이 글 쓰기 잠금을 잡고 있으면 하지 않고 다음에, 옮기는 사이 옛 초안이 바뀌면 옛것을 지우지 않음(감사실장 final 2차)", async () => {
+  const s = boot();
+  const A0 = makeClient(s);
+  await A0.connect(s.staff[0].code);
+  const cfg = A0.store.m.get(K.cfg);
+  const d1 = { id: id20("old"), body: "옛 초안", place: "" };
+  const L = mutex();
+  const st = memStore({ [K.cfg]: cfg, [K.draft1]: JSON.stringify(d1) });
+  const rel = L.hold("handover-compose");
+  const A = makeClient(s, { store: st, locks: L });
+  A.ho.start();
+  await A.flush(20);
+  assert.deepEqual([st.m.has(K.draft1), st.m.has(K.draft)], [true, false]);
+  rel();
+  await settle(A);
+  assert.deepEqual([st.m.has(K.draft1), st.json(K.draft).body], [false, "옛 초안"]);
+  // 옮기는 사이 옛 초안이 바뀜 — 새 초안은 적되 옛것은 지우지 않음
+  const st2 = memStore({ [K.cfg]: cfg, [K.draft1]: JSON.stringify(d1) });
+  const set0 = st2.set;
+  let once = false;
+  st2.set = (k, v) => { set0(k, v); if (k === K.draft && !once) { once = true; st2.m.set(K.draft1, JSON.stringify({ ...d1, body: "옛 판 창에서 더 쓴 글" })); } };
+  const B = makeClient(s, { store: st2 });
+  B.net.down = true;
+  B.ho.start();
+  await B.flush(20);
+  assert.deepEqual([st2.json(K.draft1).body, st2.json(K.draft).body], ["옛 판 창에서 더 쓴 글", "옛 초안"]);
+});
+
+test("옛 판(v2) 보낼 글을 남긴 채 다른 코드로 처음 판 3을 켜면 — 그 글은 쓴 사람에게만 보임(전환 때 연결 번호로 묶지 않음)(감사실장 final 2차)", async () => {
+  const s = boot();
+  const doc = toolbarDoc();
+  const st = memStore({ [K.outbox2]: JSON.stringify([ox("post", id20("kimv2"), { v2: true, sv: SV1, me: s.staff[0].id, body: "김사감 옛 판 글" })]) });
+  const A = makeClient(s, { store: st, doc });
+  await A.connect(s.staff[1].code);
+  await settle(A);
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  assert.ok(!doc.allText().includes("김사감 옛 판 글"));
+  assert.match(doc.text("ho-in-body"), /다른 개인 코드로 보내지 못한 것\(내용은 숨김/);
+  assert.equal(A.t.saveCfg({ url: URL1, code: s.staff[0].code, place: "" }), "저장했습니다");
+  await settle(A);
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  assert.match(doc.text("ho-in-body"), /김사감 옛 판 글/);
+});
+
+// ── 감사실장 최종 검토 뒤 결함 되살리기에서 놓친 것(12-04) ──
+
+test("옛 초안(v1) 옮기기 — 보낼 목록 잠금을 기다리는 사이 업무 공유를 끄면 초안도 옮기지 않음(감사 지적 #7)", async () => {
+  const s = boot();
+  const A0 = makeClient(s);
+  await A0.connect(s.staff[0].code);
+  const cfg = A0.store.m.get(K.cfg);
+  const d1 = { id: id20("old"), body: "옛 초안", place: "" };
+  const L = mutex();
+  const st = memStore({ [K.cfg]: cfg, [K.draft1]: JSON.stringify(d1) });
+  const rel = L.hold("handover-outbox");
+  const A = makeClient(s, { store: st, locks: L });
+  A.net.down = true;
+  A.ho.start();
+  await A.flush(20);
+  assert.equal(A.t.setEnabled(false), "껐습니다");
+  rel();
+  await A.flush(40);
+  assert.deepEqual([st.m.has(K.draft1), st.m.has(K.draft)], [true, false]);
+});
+
+test("코드 주인이 바뀜 — 이름을 알기 전에 쓰던 초안(쓴 사람 칸 없음)은 설정에 적힌 앞사람에게 묶어 저장하고, 그 사람이 돌아오면 이어 씀(감사 지적 #10)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A0 = makeClient(s);
+  const code = s.staff[0].code;
+  await A0.connect(code);
+  const st = memStore({ [K.cfg]: A0.store.m.get(K.cfg) });
+  const doc = toolbarDoc();
+  const A = makeClient(s, { store: st, doc });
+  A.net.down = true;
+  A.ho.start();
+  await A.flush(20);
+  assert.equal(A.S.me, null);
+  assert.equal(await A.t.openCompose(), "");
+  A.t.editDraft({ body: "이름 알기 전 초안" });
+  assert.ok(!st.json(K.draft).sid);
+  giveCode(s, code, 1);
+  A.net.down = false;
+  await settle(A);
+  assert.equal(A.S.me.id, s.staff[1].id);
+  assert.equal(A.S.draft, null);
+  assert.deepEqual([st.json(K.draft).body, st.json(K.draft).sid], ["이름 알기 전 초안", s.staff[0].id]);
+  giveCode(s, code, 0);
+  await settle(A);
+  assert.equal(A.S.me.id, s.staff[0].id);
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  assert.equal(A.S.draft && A.S.draft.body, "이름 알기 전 초안");
+});
+
+test("who 거절 — 그 항목에서 멈추고(뒤 항목도 안 보냄) 목록을 받은 뒤 주인이 그대로면 같은 동기화에서 다시 보냄(감사 지적 #11)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s);
+  await A.connect(s.staff[0].code);
+  A.net.down = true;
+  const p1 = await A.post("첫 글");
+  const p2 = await A.post("둘째 글");
+  A.net.down = false;
+  let once = false;
+  A.net.raw = req => (req.op === "post" && !once ? (once = true, { status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "who", message: "개인 코드의 주인이 바뀌었습니다 — 목록을 다시 받습니다" }) }) : null);
+  const n0 = A.net.calls.length;
+  await A.ho.sync();
+  await A.flush(20);
+  assert.deepEqual(A.net.calls.slice(n0).filter(c => c.op === "post").map(c => c.req.data.id), [p1, p1, p2]);
+  assert.equal(A.t.peekOutbox().length, 0);
+  assert.ok(hoRows(s).some(r => r[0] === p1) && hoRows(s).some(r => r[0] === p2));
+});
+
+test("목록 응답으로 코드 주인이 바뀐 것을 알면 그 응답은 받아 두지 않음 — 새 연결의 목록이 실패해도 그 글이 남지 않음(감사 지적 #12)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const st = memStore();
+  const A = makeClient(s, { store: st });
+  const code = s.staff[0].code;
+  await A.connect(code);
+  const C = makeClient(s);
+  await C.connect(s.staff[2].code);
+  await C.post("이사감에게만", { scope: "직접", pick: [s.staff[1].id] });
+  giveCode(s, code, 1);
+  let lists = 0;
+  A.net.onFetch = c => { if (c.op === "list" && ++lists === 2) A.net.down = true; };
+  await A.ho.sync();
+  await A.flush(20);
+  assert.equal(A.S.me, null);
+  assert.equal(A.S.cache, null);
+  assert.ok(!(st.m.get(K.cache) || "").includes("이사감에게만"));
+});
+
+test("옛 판(v2) 옮기기 — 못 보낸 글에 같은 번호·같은 사람 항목이 있어도 내용이 다르면 옮긴 것으로 보지 않고 원본에 남김(감사 지적 #17·#24)", async () => {
+  const s = boot();
+  const A0 = makeClient(s);
+  await A0.connect(s.staff[0].code);
+  const cfg = A0.store.m.get(K.cfg), me = s.staff[0].id, id = id20("samep");
+  const v2 = [ox("post", id, { v2: true, sv: SV1, me, body: "새로 고친 본문" })];
+  const e0 = { op: "post", id, body: "앞서 옮긴 본문", place: "", msg: "m", at: 1, oid: "v2:p:" + id, sv: SV1, sid: me, cid: id20("othercid") };
+  const st = memStore({ [K.cfg]: cfg, [K.failed2]: JSON.stringify([e0]), [K.outbox2]: JSON.stringify(v2) });
+  const A = makeClient(s, { store: st });
+  A.net.down = true;
+  A.ho.start();
+  await A.flush(20);
+  assert.deepEqual(st.json(K.outbox2).map(x => x.data.body), ["새로 고친 본문"]);
+  assert.deepEqual(A.t.readFailed2().map(e => e.body), ["앞서 옮긴 본문"]);
+});
+
+test("옛 판(v2) 글을 아직 옮기지 못했으면(다른 창이 보낼 목록 잠금을 잡음) 못 보낸 글이 없어도 남은 수 한 줄(결정 14, 감사 지적 #25)", async () => {
+  const s = boot();
+  const doc = toolbarDoc();
+  const A0 = makeClient(s);
+  await A0.connect(s.staff[0].code);
+  const cfg = A0.store.m.get(K.cfg), me = s.staff[0].id;
+  const st = memStore({ [K.cfg]: cfg, [K.outbox2]: JSON.stringify([ox("post", id20("left1"), { v2: true, sv: SV1, me, body: "남은 옛 글" })]) });
+  const L = mutex();
+  const rel = L.hold("handover-outbox");
+  const A = makeClient(s, { store: st, doc, locks: L });
+  A.ho.start();
+  await A.flush(20);
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  assert.match(doc.text("ho-in-body"), /옛 판 글 1건이 더 있습니다/);
+  rel();
+  await settle(A);
+  A.t.renderInbox();
+  assert.doesNotMatch(doc.text("ho-in-body"), /옛 판 글/);
+});
+
+test("받는 사람 더하기 — 성공 응답에 글도 '지워진 글' 표시도 없으면 성공으로 보지 않음(패널에 남고 받아 둔 글은 그대로)(감사 지적 #31)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s);
+  await A.connect(s.staff[0].code);
+  const id = await A.post("더할 글", { scope: "직접", pick: [s.staff[1].id] });
+  await A.ho.sync();
+  A.t.openAdd(id);
+  A.t.toggleAdd(s.staff[2].id);
+  const me = { ...A.S.me };
+  A.net.raw = req => (req.op === "addto" ? { status: 200, text: JSON.stringify({ proto: 3, ok: true, me }) } : null);
+  assert.equal(await A.t.addTo(), "보내지 못했습니다 — 잠시 뒤 다시 누르세요");
+  assert.ok(A.S.add);
+  assert.ok(A.S.cache.items.some(i => i && i.id === id && i.body === "더할 글"));
+  assert.ok(!A.log.notify.includes("받는 사람을 더했습니다"));
 });

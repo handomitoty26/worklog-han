@@ -26,10 +26,10 @@ const stop = (s, who) => { const x = s.staff[who]; s.sheet("사감").put(who + 2
 
 // ── 요청 형식·옛 판 ─────────────────────────────────────────
 
-test("proto: 옛 판(proto 없음·1) 요청은 인증 전에 '새로 고쳐' bad, me 없음", () => {
+test("proto: 옛 판(proto 없음·1·2) 요청은 인증 전에 '새로 고쳐' bad, me 없음", () => {
   const s = boot();
   const code = s.staff[0].code;
-  for (const raw of [JSON.stringify({ op: "list", code }), JSON.stringify({ proto: 1, op: "list", code }), JSON.stringify({ proto: "2", op: "post", code, data: {} })]) {
+  for (const raw of [JSON.stringify({ op: "list", code }), JSON.stringify({ proto: 1, op: "list", code }), JSON.stringify({ proto: "3", op: "post", code, data: {} }), JSON.stringify({ proto: 2, op: "list", code })]) {
     const r = s.call(raw);
     assert.equal(r.error, "bad", raw);
     assert.match(r.message, /새로 고쳐/);
@@ -60,7 +60,7 @@ test("인증 먼저: 틀린 코드의 큰 올리기는 내용을 보지 않고 a
 test("글 작업은 그대로 — 머리 한 줄로 post·list·ack·withdraw", () => {
   const s = boot();
   const code = s.staff[0].code;
-  assert.equal(s.call({ op: "post", code, data: { id: "abc123def", date: "2026-11-25", time: "09:30", place: "태하관", body: "줄1\n줄2 \"따옴표\"" } }).ok, true);
+  assert.equal(s.call({ op: "post", code, data: { id: "abc123def", date: "2026-11-25", time: "09:30", place: "태하관", body: "줄1\n줄2 \"따옴표\"", scope: "전체", to: ["S02"], urgent: false, need: false } }).ok, true);
   const l = s.call({ op: "list", code: s.staff[1].code });
   assert.equal(l.items[0].body, "줄1\n줄2 \"따옴표\"");
 });
@@ -101,7 +101,7 @@ test("setupSheets: 복사본(스크립트 ID 다름)·휴지통에 든 폴더면
   assert.notEqual(FOLDER(t), tf);
 });
 
-test("매니페스트: 권한은 정확히 네 개, 고급 Drive v3", () => {
+test("매니페스트: 권한은 정확히 네 개, 고급 Drive v3·Sheets v4(문장·분류를 한 번에 수식 그대로 읽기)", () => {
   const m = JSON.parse(readFileSync(new URL("../apps-script/appsscript.json", import.meta.url), "utf8"));
   assert.deepEqual([...m.oauthScopes].sort(), [
     "https://www.googleapis.com/auth/drive.file",
@@ -109,7 +109,10 @@ test("매니페스트: 권한은 정확히 네 개, 고급 Drive v3", () => {
     "https://www.googleapis.com/auth/script.scriptapp",
     "https://www.googleapis.com/auth/spreadsheets"
   ]);
-  assert.deepEqual(m.dependencies.enabledAdvancedServices, [{ userSymbol: "Drive", serviceId: "drive", version: "v3" }]);
+  assert.deepEqual(m.dependencies.enabledAdvancedServices, [
+    { userSymbol: "Drive", serviceId: "drive", version: "v3" },
+    { userSymbol: "Sheets", serviceId: "sheets", version: "v4" }
+  ]);
 });
 
 test("서버 코드: DriveApp·다른 주소를 쓰지 않음 — 밖으로 부르는 주소는 드라이브 내용 받기 하나", () => {
@@ -126,7 +129,7 @@ test("file_put: 드라이브 폴더에 파일 정보(분류·올린 사람·번�
   const bytes = Buffer.from([0, 1, 2, 250, 255, 128, 127]);
   const r = put(s, 1, { bytes, name: "근무 양식.HWPX", cat: "명단" });
   assert.equal(r.ok, true);
-  assert.deepEqual(r.me, { id: "S02", name: "이사감" });
+  assert.deepEqual(r.me, { id: "S02", name: "이사감", team: "사감" });
   assert.equal(r.file.name, "근무 양식.HWPX");
   assert.equal(r.file.by, "이사감");
   const [f] = live(s);

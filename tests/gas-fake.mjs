@@ -24,6 +24,20 @@ export class FakeSheet {
     this.validations = [];
     this.quotePrefix = !!opt.quotePrefix;
     this.writes = 0;
+    // 시험용 — 수식 칸("행,열" → 수식 글자), 다음 쓰기 실패(숫자만큼 setValues가 오류)
+    this.formulas = new Map();
+    this.failWrites = 0;
+  }
+  getMaxColumns() { return this.maxCols; }
+  insertColumnsAfter(after, n) {
+    if (after !== this.maxCols || !Number.isInteger(n) || n < 1) throw new Error("insertColumnsAfter는 끝에 붙이기만(가짜)");
+    this.maxCols += n;
+    return this;
+  }
+  // 시험용 — 운영자가 수식을 넣은 것처럼(보이는 값은 계산 결과)
+  putFormula(row, col, formula, shown) {
+    this.formulas.set(row + "," + col, formula);
+    this.cells[row - 1][col - 1] = shown;
   }
   get maxRows() { return this.cells.length; }
   getName() { return this.name; }
@@ -75,10 +89,18 @@ class FakeRange {
   getDisplayValues() {
     const out = Array.from({ length: this.nr }, () => new Array(this.nc).fill(""));
     this.each((r, c, i, j) => { out[i][j] = this.sh.cells[r][c] ?? ""; });
+    // 시험용 — 읽은 직후 불림(그 사이 다른 실행이 끼어드는 것을 흉내, 감사 지적 #34)
+    if (this.sh.afterRead) this.sh.afterRead(this);
+    return out;
+  }
+  getFormulas() {
+    const out = Array.from({ length: this.nr }, () => new Array(this.nc).fill(""));
+    this.each((r, c, i, j) => { out[i][j] = this.sh.formulas.get((r + 1) + "," + (c + 1)) ?? ""; });
     return out;
   }
   setValues(vals) {
     if (!Array.isArray(vals) || vals.length !== this.nr || vals.some(x => !Array.isArray(x) || x.length !== this.nc)) throw new Error("setValues 크기가 맞지 않습니다");
+    if (this.sh.failWrites > 0) { this.sh.failWrites--; throw new Error("쓰기 실패(가짜): " + this.sh.name); }
     this.each((r, c, i, j) => {
       const v = vals[i][j];
       if (typeof v !== "string") throw new Error("문자열만 씁니다: " + typeof v);
@@ -96,9 +118,10 @@ class FakeRange {
 }
 
 class FakeSpreadsheet {
-  constructor(opt) { this.sheets = new Map(); this.tz = null; this.opt = opt; this.id = "test-sheet-id-not-real"; }
+  constructor(opt) { this.sheets = new Map(); this.tz = null; this.opt = opt; this.id = "test-sheet-id-not-real"; this.onGet = null; }
   getId() { return this.id; }
-  getSheetByName(n) { return this.sheets.get(n) ?? null; }
+  // onGet(이름) — 시험용 끼어들기(요청 도중 운영자가 시트를 바꾼 것처럼)
+  getSheetByName(n) { if (this.onGet) this.onGet(n); return this.sheets.get(n) ?? null; }
   insertSheet(n) {
     if (this.sheets.has(n)) throw new Error("이미 있는 시트");
     const sh = new FakeSheet(n, this.opt);
@@ -234,13 +257,16 @@ export function makeServer(opt = {}) {
   const drive = makeDrive(clock);
   const cache = makeCache(clock);
   const fetches = [];
-  const ss = new FakeSpreadsheet({ quotePrefix: opt.quotePrefix, maxRows: opt.maxRows });
+  const ss = new FakeSpreadsheet({ quotePrefix: opt.quotePrefix, maxRows: opt.maxRows, maxCols: opt.maxCols });
   // hook(n) — n번째 잠금 시도 때 불림(false를 돌려주면 그 시도만 실패, 시도 사이에 일어난 일을 흉내 낼 때)
-  const lock = { ok: true, held: 0, released: 0, waits: [], tries: 0, hook: null };
+  // cur — 지금 잠금을 잡은 실행. 잡혀 있는 동안 다른 실행(시험이 안에서 부른 요청)의 시도는 기다리다 실패(blocked — 실제 잠금처럼, 감사 지적 #34)
+  const lock = { ok: true, held: 0, released: 0, waits: [], tries: 0, hook: null, cur: null, blocked: 0 };
   const props = new Map();
   const triggers = [];
   const logs = [], errors = [];
   let flushes = 0;
+  // failFlush — 남은 수만큼 SpreadsheetApp.flush가 오류(쓰기는 이미 시트에 들어간 뒤 — 저장 성공 뒤 응답 전에 실패하는 것을 흉내)
+  let failFlush = 0;
   // 실행 흉내 — 편집기(editor)가 아니면 getActive를 위반으로 적고 오류를 던짐(doPost가 삼켜도 run이 시험을 실패시킴)
   let mode = "editor", opens = 0;
   const violations = [];
@@ -261,7 +287,7 @@ export function makeServer(opt = {}) {
         if (id === ss.id) return ss;
         throw new Error("없는 시트입니다(가짜)");
       },
-      flush: () => { flushes++; },
+      flush: () => { flushes++; if (failFlush > 0) { failFlush--; throw new Error("flush 실패(가짜)"); } },
       newDataValidation: () => {
         const rule = {};
         const b = {
@@ -273,10 +299,19 @@ export function makeServer(opt = {}) {
       }
     },
     LockService: {
-      getScriptLock: () => ({
-        tryLock(ms) { lock.waits.push(ms); const n = ++lock.tries; if (lock.hook && lock.hook(n) === false) return false; if (!lock.ok) return false; lock.held++; return true; },
-        releaseLock() { lock.released++; }
-      })
+      getScriptLock: () => {
+        const tok = {};
+        return {
+          tryLock(ms) {
+            lock.waits.push(ms); const n = ++lock.tries;
+            if (lock.hook && lock.hook(n) === false) return false;
+            if (!lock.ok) return false;
+            if (lock.cur) { lock.blocked++; return false; }
+            lock.cur = tok; lock.held++; return true;
+          },
+          releaseLock() { lock.released++; if (lock.cur === tok) lock.cur = null; }
+        };
+      }
     },
     ContentService: {
       MimeType: { JSON: "JSON", TEXT: "TEXT" },
@@ -289,6 +324,30 @@ export function makeServer(opt = {}) {
       }
     },
     Drive: drive.Drive,
+    // 고급 Sheets 서비스 — 서버가 쓰는 모양('탭'!A2:열, 수식 그대로)만. 수식 칸은 수식 글, 나머지는 칸 값, 끝의 빈 칸·빈 줄은 빼고(실제 API처럼)
+    Sheets: {
+      Spreadsheets: {
+        Values: {
+          get(id, range, o) {
+            if (id !== ss.id) throw new Error("없는 시트입니다(가짜)");
+            if (!o || o.valueRenderOption !== "FORMULA") throw new Error("가짜: 수식 그대로 읽기만");
+            const m = /^'([^']+)'!A2:([A-Z])$/.exec(range);
+            if (!m) throw new Error("가짜: 범위 모양 " + range);
+            const sh = ss.getSheetByName(m[1]);
+            if (!sh) throw new Error("가짜: 없는 탭 " + m[1]);
+            const nc = m[2].charCodeAt(0) - 64, values = [];
+            for (let r = 2; r <= sh.getLastRow(); r++) {
+              const row = [];
+              for (let c = 1; c <= nc; c++) { const f = sh.formulas.get(r + "," + c); row.push(f !== undefined ? f : sh.cells[r - 1][c - 1] ?? ""); }
+              while (row.length && row[row.length - 1] === "") row.pop();
+              values.push(row);
+            }
+            while (values.length && !values[values.length - 1].length) values.pop();
+            return values.length ? { range, values } : { range };
+          }
+        }
+      }
+    },
     CacheService: { getScriptCache: () => cache.api },
     UrlFetchApp: {
       fetch(url, o = {}) {
@@ -333,6 +392,7 @@ export function makeServer(opt = {}) {
       getScriptProperties: () => ({
         getProperty: k => (props.has(k) ? props.get(k) : null),
         setProperty(k, v) { props.set(k, String(v)); },
+        deleteProperty(k) { props.delete(k); },
         // 실제처럼 두 번째 인자가 참일 때만 다른 속성을 모두 지움(기본은 합치기)
         setProperties(obj, deleteAll) {
           if (deleteAll) props.clear();
@@ -362,12 +422,12 @@ export function makeServer(opt = {}) {
   const ctx = vm.createContext(sandbox);
   vm.runInContext(SRC, ctx, { filename: "handover-server.gs" });
   ctx.nowMs_ = () => clock.now;
-  // 모드는 finally로 반드시 풀고, 위반이 생겼으면 원래 결과와 상관없이 실패
+  // 모드는 finally로 반드시 되돌리고(안에서 부른 다른 요청이 끝나도 바깥 실행의 모드는 그대로), 위반이 생겼으면 원래 결과와 상관없이 실패
   const run = (m, fn) => {
-    const before = violations.length;
+    const before = violations.length, prev = mode;
     mode = m;
     let out, err, threw = false;
-    try { out = fn(); } catch (e) { threw = true; err = e; } finally { mode = "editor"; }
+    try { out = fn(); } catch (e) { threw = true; err = e; } finally { mode = prev; }
     if (violations.length > before) throw new Error("웹 앱·트리거 흉내에서 getActive를 불렀습니다: " + violations.slice(before).join(", "));
     if (threw) throw err;
     return out;
@@ -375,15 +435,31 @@ export function makeServer(opt = {}) {
   const s = {
     ctx, ss, clock, lock, props, triggers, logs, errors, ids, violations, drive, cache: cache.m, fetches,
     get flushes() { return flushes; },
+    get failFlush() { return failFlush; },
+    set failFlush(n) { failFlush = n; },
     get opens() { return opens; },
     sheet: n => ss.getSheetByName(n),
-    // 웹 앱에 POST를 보낸 것처럼 doPost를 부르고 JSON 응답을 돌려줌 — 객체면 v2 앱처럼 proto 2를 붙인 머리 한 줄(+ rest가 있으면 줄바꿈 뒤 내용),
-    // 문자열이면 그대로(옛 판·깨진 요청 시험용)
+    // 웹 앱에 POST를 보낸 것처럼 doPost를 부르고 JSON 응답을 돌려줌 — 객체면 v3 앱처럼 proto 3을 붙인 머리 한 줄(+ rest가 있으면 줄바꿈 뒤 내용),
+    // 문자열이면 그대로(옛 판·깨진 요청 시험용). 모든 응답에 proto 3이 있는지 확인한 뒤 그 칸은 빼고 돌려줌
+    // 글 쓰기(post·ack·addto·withdraw)에 who가 없으면 그 코드의 지금 사감 ID를 채움(앱이 항목을 만든 팀원 ID를 보내는 것처럼 — who 자체는 따로 시험)
     call(body, rest) {
-      const contents = typeof body === "string" ? body : JSON.stringify("proto" in body ? body : { proto: 2, ...body }) + (rest === undefined ? "" : "\n" + rest);
+      if (typeof body === "object" && ["post", "ack", "addto", "withdraw"].includes(body.op) && !("who" in body)) {
+        const norm = c => String(c ?? "").replace(/[\s-]/g, "").toUpperCase(), sh = ss.sheets.get("사감");
+        const row = sh ? sh.rowsOf(6).find(r => norm(r[2]) === norm(body.code)) : null;
+        body = { ...body, who: row ? String(row[0]).trim() : "" };
+      }
+      const contents = typeof body === "string" ? body : JSON.stringify("proto" in body ? body : { proto: 3, ...body }) + (rest === undefined ? "" : "\n" + rest);
       const out = run("web", () => ctx.doPost({ postData: { contents, type: "text/plain" } }));
       if (out.getMimeType() !== "JSON") throw new Error("응답 형식이 JSON이 아닙니다");
-      return JSON.parse(out.getContent());
+      const r = JSON.parse(out.getContent());
+      if (r.proto !== 3) throw new Error("응답에 proto 3이 없습니다: " + out.getContent().slice(0, 200));
+      delete r.proto;
+      return r;
+    },
+    // 앱 시험용 — 앱이 보낸 본문 그대로 doPost를 부르고 응답 글자 그대로(proto 칸 포함)
+    callRaw(contents) {
+      const out = run("web", () => ctx.doPost({ postData: { contents, type: "text/plain" } }));
+      return out.getContent();
     },
     // 웹 앱 실행 흉내(doGet·날 것의 doPost)
     web: fn => run("web", fn),
@@ -393,12 +469,15 @@ export function makeServer(opt = {}) {
   return s;
 }
 
-// 시트 준비 + 사감 이름 넣고 코드 발급까지 — 사감 목록을 돌려줌
+// 시트 준비 + 사감 이름(·소속) 넣고 코드 발급까지 — 사감 목록을 돌려줌. 이름 자리에 ["이름", "교사"]처럼 주면 소속도(기본은 "사감")
 export function boot(names = ["김사감", "이사감"], opt = {}) {
   const s = makeServer(opt);
   s.ctx.setupSheets();
-  names.forEach((n, i) => s.sheet("사감").put(i + 2, ["", n]));
+  names.forEach((n, i) => {
+    const [name, team] = Array.isArray(n) ? n : [n, "사감"];
+    s.sheet("사감").put(i + 2, ["", name, "", "", "", team]);
+  });
   s.ctx.issueCodes();
-  s.staff = s.sheet("사감").rowsOf(5).map(r => ({ id: r[0], name: r[1], code: r[2], st: r[3], made: r[4] }));
+  s.staff = s.sheet("사감").rowsOf(6).map(r => ({ id: r[0], name: r[1], code: r[2], st: r[3], made: r[4], team: r[5] }));
   return s;
 }

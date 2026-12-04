@@ -1,19 +1,24 @@
 // 관리일지 업무 공유 서버(글·확인·공용 파일) — 운영자 구글 계정 시트에 붙여 쓰는 Apps Script 웹 앱
 
-// 규칙(설계서 review-purpose.md): 인증은 허용 목록(모양 맞는 12자 코드 + 상태 정확히 "사용"),
+// 규칙(설계서 review-purpose.md): 인증은 허용 목록(모양 맞는 12자 코드 + 상태 정확히 "사용" + 사감 ID가 표에서 하나),
 // 이름·권한은 서버만 정함, 같은 요청을 두 번 받아도 결과가 같음, 모든 칸은 텍스트 서식(@) + 앞글자 막기.
+// 업무 보드(proto 3): 누가 어느 글을 보는지는 서버만 가른다 — 볼 수 없는 글은 응답에 한 글자도 싣지 않고, 판·범위·받는 사람·검증 칸이
+// 어긋나면 작성자만 본다(전원 공개로 넘기지 않음). 받는 사람은 올릴 때 확정한 처음 값 그대로, 더하기는 `확인` 탭 "더함" 한 줄로만.
 // 공용 파일: 드라이브는 이 앱이 만든 파일만(drive.file), 장부는 드라이브 폴더 자체, 앱에서는 지우지 않음,
 // 서버가 밖으로 부르는 주소는 드라이브 내용 받기 하나뿐.
 
 var HO = {
-  PROTO: 2,
+  PROTO: 3,
   CODE_CHARS: "ABCDEFGHJKLMNPQRSTUVWXYZ23456789",
   BODY_MAX: 2000,
   PLACE_MAX: 30,
   MEMO_MAX: 200,
   NAME_MAX: 40,
   LIST_DAYS: 14,
-  LIST_MAX: 300,
+  OPEN_MAX: 150,
+  LIST_TOTAL: 400,
+  TO_MAX: 20,
+  GROUP_MAX: 50,
   KEEP_DAYS: 365,
   REQ_MAX: 20000,
   PUT_MAX: 14000000,
@@ -24,6 +29,13 @@ var HO = {
   CAT_COUNT: 20,
   CAT_NAME_MAX: 20,
   CATS_FIRST: ["양식", "명단", "규정", "공문", "기타"],
+  PH_CAT_MAX: 10,
+  PH_MAX: 100,
+  PH_CATS: 8,
+  PH_COUNT: 40,
+  PH_FIRST: [["순찰", "순찰 이상 없음"], ["시설", "시설팀 접수 필요"], ["일반", "확인 부탁드립니다"]],
+  SCOPES: ["전체", "사감", "교사", "직접"],
+  TEAMS: ["사감", "교사"],
   EXTS: ["hwp", "hwpx", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "jpg", "jpeg", "png", "gif"],
   PAGE: 100,
   OLD_CATS: 50,
@@ -34,14 +46,18 @@ var HO = {
   FOLDER_NAME: "사감실 공용 파일",
   FOLDER_MIME: "application/vnd.google-apps.folder",
   SHEETS: {
-    "사감": ["사감 ID", "이름", "코드", "상태", "만든 시각"],
-    "인계": ["id", "받은 시각", "날짜", "시각", "근무지", "작성자 ID", "작성자 이름", "내용", "상태", "취소 시각"],
+    "사감": ["사감 ID", "이름", "코드", "상태", "만든 시각", "소속"],
+    "인계": ["id", "받은 시각", "날짜", "시각", "근무지", "작성자 ID", "작성자 이름", "내용", "상태", "취소 시각", "판", "범위", "받는 사람", "긴급", "조치 필요", "검증"],
     "확인": ["인계 id", "사감 ID", "이름", "종류", "시각", "메모"],
-    "분류": ["분류 이름"]
-  }
+    "분류": ["분류 이름"],
+    "문장": ["분류", "문장"]
+  },
+  // 옛 판 머리줄 길이 — 앞부분이 지금 머리줄과 같고 그 뒤가 비면 setupSheets가 새 칸 이름을 붙임
+  OLD_HEAD: { "사감": 5, "인계": 10 }
 };
 var FID_RE = /^[A-Za-z0-9_-]{10,100}$/;
 var PUT_ID_RE = /^[A-Za-z0-9]{20}$/;
+var REQ_RE = /^[A-Za-z0-9]{8,40}$/;
 var SHA_RE = /^[0-9a-f]{64}$/;
 var B64_RE = /^[A-Za-z0-9+\/]*={0,2}$/;
 var PAGE_RE = /^[!-~]{1,2000}$/; // 드라이브 다음 쪽 표시는 ~!!~·+·/·= 같은 글자를 씀 — 빈칸·제어 문자 없는 인쇄 가능 글자만
@@ -59,6 +75,9 @@ var DAY_MS = 864e5;
 // 인증 전에는 머리만 파싱한다(큰 본문을 인증 없이 다루지 않음).
 function doPost(e) {
   try {
+    // 점검 모드(되돌리기 — 설계 결정 10): 스크립트 속성 하나로 모든 요청을 멈춤, 시트는 그대로. 받을 때·쓰기 잠금을 잡은 뒤·응답 직전에 봄
+    // (점검을 켜기 전에 시작한 요청도 본문을 내보내거나 쓰지 않게 — 감사 지적)
+    if (maintOn_()) return out_(maint_());
     var raw = e && e.postData && typeof e.postData.contents === "string" ? e.postData.contents : null;
     var pr = parseReq_(raw);
     if (!pr) return out_(bad_("요청 형식이 맞지 않습니다"));
@@ -70,14 +89,21 @@ function doPost(e) {
     if (!me) return out_({ ok: false, error: "auth" });
     var op = req.op, r;
     if (op === "file_put" ? pr.rest === null : (pr.rest !== null || raw.length > HO.REQ_MAX)) return out_(bad_("요청 형식이 맞지 않습니다"));
-    if (op === "list") r = list_();
-    else if (op === "post") r = post_(me, req.data);
-    else if (op === "ack") r = ack_(me, req.data);
-    else if (op === "withdraw") r = withdraw_(me, req.data);
+    // 글 쓰기(올리기·확인·더하기·삭제)는 앱이 그 항목을 만든 팀원 ID(who)를 함께 보냄 — 시트에서 코드 주인이 바뀌었으면 쓰지 않음(앱은 항목을
+    // 보낼 목록에 둔 채 목록을 다시 받아 주인을 가림 — 감사 지적)
+    if ((op === "post" || op === "ack" || op === "addto" || op === "withdraw") && req.who !== me.id) {
+      return out_({ ok: false, error: "who", message: "개인 코드의 주인이 바뀌었습니다 — 목록을 다시 받습니다" });
+    }
+    if (op === "list") r = list_(me, code);
+    else if (op === "post") r = post_(me, code, req.data);
+    else if (op === "ack") r = ack_(me, code, req.data);
+    else if (op === "addto") r = addto_(me, code, req.data);
+    else if (op === "withdraw") r = withdraw_(me, code, req.data);
     else if (op === "files") r = files_(me, code, req.data);
     else if (op === "file_put") r = filePut_(me, code, req.data, pr.rest);
     else if (op === "file_get") r = fileGet_(me, code, req.data);
     else r = bad_("알 수 없는 요청입니다");
+    if (maintOn_()) return out_(maint_());
     if (r.ok) r.me = me;
     return out_(r);
   } catch (err) {
@@ -92,62 +118,87 @@ function doGet() {
 
 // ── 요청 처리 ───────────────────────────────────────────────
 
-function list_() {
-  var from = nowMs_() - HO.LIST_DAYS * DAY_MS;
-  var ho = rows_(sheet_("인계"), 10), seen = Object.create(null), items = [];
+// 목록 — 볼 수 있는 글만 먼저 거른 뒤, 미조치(나이 상관없이 최대 150 — 넘으면 openMore)를 먼저 넣고 최근 14일 글로 채움(합계 400, 설계 표 18).
+// 함께 팀원(지금 "사용")과 자주 쓰는 문장. 응답 직전에 팀원을 다시 확인(읽는 사이 "중지"된 팀원에게 글을 주지 않음 — 설계 표 6)
+function list_(me, code) {
+  var from = nowMs_() - HO.LIST_DAYS * DAY_MS, staff = staffTable_(), sm = staffMap_(staff);
+  var ix = index_(rows_(sheet_("확인"), 6)), ho = rows_(sheet_("인계"), 16), dup = dupIds_(ho);
+  var seen = Object.create(null), open = [], recent = [];
   for (var i = 0; i < ho.length; i++) {
-    var r = ho[i], id = String(r[0]).trim();
-    if (!HID_RE.test(id) || seen[id]) continue;
-    seen[id] = true;
-    if (String(r[8]).trim() !== "정상") continue;
-    var at = stampMs_(r[1]);
-    if (!(at >= from)) continue;
-    items.push({
-      id: id, at: String(r[1]).trim(), date: String(r[2]).trim(), time: String(r[3]).trim(),
-      place: unguard_(r[4]), sid: String(r[5]).trim(), name: unguard_(r[6]), body: unguard_(r[7]), acks: []
-    });
+    var h = hoOf_(ho[i]);
+    if (!HID_RE.test(h.id) || seen[h.id]) continue;
+    seen[h.id] = true;
+    if (h.st !== "정상") continue;
+    var at = stampMs_(h.at);
+    if (isNaN(at)) continue;
+    // 같은 번호가 여러 줄 — 첫 줄만, 검증된 작성자에게만 깨진 글(작성자만)로, 기록은 붙이지 않음
+    var x = dup[h.id] ? empty_() : ix[h.id] || empty_(), acc = access_(h, x, me.id);
+    if (!acc || (dup[h.id] && !acc.mine)) continue;
+    if (dup[h.id]) acc = { v: 3, bad: true, owner: acc.owner, mine: true, to: [], all: [], adds: [] };
+    var rc = recs_(h, acc, x), e = { h: h, acc: acc, rc: rc };
+    if (isOpen_(h, acc, rc)) open.push(e);
+    else if (at >= from) recent.push(e);
   }
-  items.sort(function (a, b) { return a.at < b.at ? 1 : a.at > b.at ? -1 : 0; });
-  items = items.slice(0, HO.LIST_MAX);
-  var byId = Object.create(null);
-  items.forEach(function (it) { byId[it.id] = it; });
-  var ak = rows_(sheet_("확인"), 6), dup = Object.create(null);
-  for (var j = 0; j < ak.length; j++) {
-    var a = ak[j], hid = String(a[0]).trim(), it2 = byId[hid];
-    if (!it2) continue;
-    var kind = kindOf_(String(a[3]).trim()), sid = String(a[1]).trim();
-    if (!kind || !SID_RE.test(sid)) continue;
-    var key = hid + "|" + sid + "|" + kind;
-    if (dup[key]) continue;
-    dup[key] = true;
-    it2.acks.push({ sid: sid, name: unguard_(a[2]), kind: kind, at: String(a[4]).trim(), memo: unguard_(a[5]) });
-  }
-  return { ok: true, items: items };
+  open.sort(byAt_);
+  recent.sort(byAt_);
+  var more = open.length > HO.OPEN_MAX;
+  open = open.slice(0, HO.OPEN_MAX);
+  var pick = open.concat(recent.slice(0, HO.LIST_TOTAL - open.length)).sort(byAt_);
+  var r = {
+    ok: true,
+    items: pick.map(function (e) { return item_(e.h, e.acc, e.rc, sm); }),
+    team: staff.filter(function (s) { return s.on; }).map(function (s) { return { id: s.id, name: s.name, team: s.team }; }),
+    phrases: phrases_()
+  };
+  if (more) r.openMore = true;
+  if (!sameStaff_(code, me)) return { ok: false, error: "auth" };
+  return r;
 }
 
-function post_(me, d) {
+// 올리기 — 같은 번호가 있으면 같은 사람·같은 처음 값일 때만 ok(응답을 잃은 재전송). 새 글이면 잠금 안에서 지금 명단으로 받는 사람을 다시
+// 계산해 앱이 보여 준 목록과 같을 때만 적음(그 읽기가 확정 시점 — 설계 표 11). 다르면 "받는 사람이 바뀌었습니다"(앱은 원문을 못 보낸 글로)
+function post_(me, code, d) {
   if (!isObj_(d)) return bad_("글 형식이 맞지 않습니다");
-  var id = d.id, date = d.date, time = d.time, place = d.place, body = d.body;
+  var id = d.id, date = d.date, time = d.time, place = d.place, body = d.body, scope = d.scope;
   if (typeof id !== "string" || !HID_RE.test(id)) return bad_("글 번호 형식이 맞지 않습니다");
   if (!realDate_(date)) return bad_("날짜는 14일 전부터 내일까지만 됩니다");
   if (typeof time !== "string" || !TIME_RE.test(time)) return bad_("시각 형식이 맞지 않습니다");
   if (typeof place !== "string" || place.length > HO.PLACE_MAX) return bad_("근무지는 30자까지입니다");
   if (typeof body !== "string" || !body.trim() || body.length > HO.BODY_MAX) return bad_("내용은 1~2000자입니다");
+  if (typeof scope !== "string" || HO.SCOPES.indexOf(scope) < 0) return bad_("받는 사람을 고르세요");
+  var to = idList_(d.to, scope === "직접" ? HO.TO_MAX : HO.GROUP_MAX);
+  if (!to) return bad_("받는 사람 형식이 맞지 않습니다");
+  if (typeof d.urgent !== "boolean" || typeof d.need !== "boolean") return bad_("긴급·조치 필요 형식이 맞지 않습니다");
+  var toS = to.join(","), ur = d.urgent ? "예" : "", nd = d.need ? "예" : "";
   return locked_(function () {
+    if (!sameStaff_(code, me)) return { ok: false, error: "auth" };
     var sh = sheet_("인계"), f = findHo_(sh, id);
-    // 같은 번호는 같은 사람·같은 내용(근무지·본문)일 때만 이미 받은 글 — 다른 내용이면 받지 않음(앱이 원문을 못 보낸 글로 남김)
     if (f) {
-      if (String(f.r[5]).trim() !== me.id) return bad_("글 번호가 겹칩니다");
-      return unguard_(f.r[7]) === body && unguard_(f.r[4]) === place.trim() ? { ok: true } : bad_("같은 번호로 다른 내용의 글이 이미 있습니다 — 다시 써 주세요");
+      var h = f.dup ? null : hoOf_(f.r);
+      // 다른 작성자의 글과 겹치면 숨은 글이든 아니든 같은 답(설계 표 5) — 시트에서 같은 번호가 여러 줄이어도 같음
+      if (!h || ownerOf_(h) !== me.id) return bad_("글 번호가 겹칩니다 — 다시 써 주세요");
+      if (h.body !== body || h.place !== place.trim() || h.ver !== "3" || h.scope !== scope || h.toRaw !== toS || h.urgent !== ur || h.need !== nd) {
+        return bad_("같은 번호로 다른 내용의 글이 이미 있습니다 — 다시 써 주세요");
+      }
+      // 이미 받은 글(응답을 잃은 재전송) — 지금 보이면 그 글, 취소·숨김이면 gone(앱은 보낼 목록에서 빼고 화면에 만들어 넣지 않음 — 감사 지적)
+      var it = h.st === "정상" ? itemFor_(h, me) : null;
+      return it ? { ok: true, item: it } : { ok: true, gone: true };
     }
-    // 날짜 범위는 새 글에만 — 이미 받은 글을 응답만 잃고 다음 날 다시 보내도 ok
+    // 날짜 범위·받는 사람 재계산은 새 글에만 — 이미 받은 글을 응답만 잃고 다음 날 다시 보내도 ok
     if (!dateOk_(date)) return bad_("날짜는 14일 전부터 내일까지만 됩니다");
-    append_(sh, [[id, stamp_(nowMs_()), date, time, place.trim(), me.id, me.name, body, "정상", ""]]);
-    return { ok: true };
+    if (!to.length) return bad_("받는 사람이 없습니다 — 다시 골라 주세요");
+    var staff = staffTable_(), want = scope === "직접" ? null : groupOf_(staff, scope, me.id);
+    if (want && !want.length) return bad_("받는 사람이 없습니다 — 다시 골라 주세요");
+    var same = want ? want.join(",") === toS : to.every(function (x) { return x !== me.id && activeIn_(staff, x); });
+    if (!same) return bad_("받는 사람이 바뀌었습니다 — 다시 골라 주세요");
+    var row = [id, stamp_(nowMs_()), date, time, place.trim(), me.id, me.name, body, "정상", "", "3", scope, toS, ur, nd, postCell_(id, me.id, scope, toS, ur, nd)];
+    append_(sh, [row]);
+    return { ok: true, item: itemFor_(hoOf_(row.map(guard_)), me, staff) };
   });
 }
 
-function ack_(me, d) {
+// 확인·조치 완료 — 행을 찾은 즉시 볼 수 있는지부터(숨은 글·없는 글은 같은 답), 그다음 취소·권한·중복(설계 표 3·4)
+function ack_(me, code, d) {
   if (!isObj_(d)) return bad_("확인 형식이 맞지 않습니다");
   var hid = d.id, kind = d.kind, memo = d.memo === undefined ? "" : d.memo;
   if (typeof hid !== "string" || !HID_RE.test(hid)) return bad_("글 번호 형식이 맞지 않습니다");
@@ -156,32 +207,304 @@ function ack_(me, d) {
   if (typeof memo !== "string" || memo.length > HO.MEMO_MAX) return bad_("메모는 200자까지입니다");
   if (kind === "ack" && memo.trim()) return bad_("확인에는 메모를 쓰지 않습니다");
   return locked_(function () {
-    var f = findHo_(sheet_("인계"), hid);
-    if (!f) return bad_("없는 글입니다");
-    if (String(f.r[8]).trim() !== "정상") return { ok: true };
-    var sh = sheet_("확인"), rs = rows_(sh, 6);
-    for (var i = 0; i < rs.length; i++) {
-      if (String(rs[i][0]).trim() === hid && String(rs[i][1]).trim() === me.id && String(rs[i][3]).trim() === label) return { ok: true };
+    if (!sameStaff_(code, me)) return { ok: false, error: "auth" };
+    var f = findHo_(sheet_("인계"), hid), sh = sheet_("확인");
+    var h = f && !f.dup ? hoOf_(f.r) : null, x = h ? index_(rows_(sh, 6))[hid] || empty_() : null, acc = h ? access_(h, x, me.id) : null;
+    if (!acc) return bad_("없는 글입니다");
+    // 순서: 볼 수 있는지 → 권한 → 취소된 글(ok·gone, 쓰지 않음) → 중복 — 권한이 없는 요청은 글이 취소됐어도 거절(삭제·더하기와 같음)
+    var mine = acc.mine, rcpt = acc.v === 3 && !acc.bad && acc.all.indexOf(me.id) >= 0, rc = recs_(h, acc, x);
+    if (kind === "ack") {
+      // 판 3 받는 사람만(옛 글은 작성자만 보므로 확인할 사람이 없음 — 결정 13)
+      if (mine) return bad_("내 글은 확인하지 않습니다");
+      if (!rcpt) return bad_("받는 사람만 확인합니다");
+      if (h.st !== "정상") return { ok: true, gone: true };
+      if (rc.ackBy[me.id]) return { ok: true };
+      append_(sh, [[hid, me.id, me.name, label, stamp_(nowMs_()), ""]]);
+      return { ok: true };
     }
-    append_(sh, [[hid, me.id, me.name, label, stamp_(nowMs_()), memo.trim()]]);
-    return { ok: true };
+    // 조치 완료 — 판 3의 조치 필요 글에서 작성자·받는 사람만, 글마다 한 건(같은 잠금 안이라 동시에 눌러도 한 건). 옛 글은 새로 받지 않음(설계 표 16)
+    if (acc.v !== 3 || acc.bad) return bad_("이 글에는 조치 완료를 적지 않습니다");
+    if (h.need !== "예") return bad_("조치 필요 글이 아닙니다");
+    if (!mine && !rcpt) return bad_("작성자와 받는 사람만 조치 완료를 적습니다");
+    if (h.st !== "정상") return { ok: true, gone: true };
+    if (rc.done) return { ok: true, done: rc.done };
+    var rec = { sid: me.id, name: me.name, at: stamp_(nowMs_()), memo: memo.trim() };
+    append_(sh, [[hid, me.id, me.name, label, rec.at, rec.memo]]);
+    return { ok: true, done: rec };
   });
 }
 
-function withdraw_(me, d) {
+// 받는 사람 더하기 — 작성자만, 판 3·정상·범위 "전체"가 아닌 글. `확인` 탭에 "더함" 한 줄만 씀(받는 사람 칸은 처음 값 그대로 — 한 번 쓰기라 반쪽이 없음,
+// 설계 표 12·13). 같은 요청 번호를 다시 받으면 ok(응답을 잃은 재전송)
+function addto_(me, code, d) {
+  if (!isObj_(d)) return bad_("요청 형식이 맞지 않습니다");
+  var hid = d.id, rq = d.req;
+  if (typeof hid !== "string" || !HID_RE.test(hid)) return bad_("글 번호 형식이 맞지 않습니다");
+  if (typeof rq !== "string" || !REQ_RE.test(rq)) return bad_("요청 번호 형식이 맞지 않습니다");
+  var ids = idList_(d.ids, HO.TO_MAX);
+  if (!ids || !ids.length) return bad_("더할 팀원을 고르세요");
+  var idsS = ids.join(",");
+  return locked_(function () {
+    if (!sameStaff_(code, me)) return { ok: false, error: "auth" };
+    var f = findHo_(sheet_("인계"), hid), sh = sheet_("확인");
+    var h = f && !f.dup ? hoOf_(f.r) : null, x = h ? index_(rows_(sh, 6))[hid] || empty_() : null, acc = h ? access_(h, x, me.id) : null;
+    if (!acc) return bad_("없는 글입니다");
+    // 볼 수 있는지 → 작성자 → 취소된 글(ok·gone, 쓰지 않음 — 앱은 "더했습니다"라고 하지 않음) — 삭제와 같은 순서
+    if (!acc.mine) return { ok: false, error: "forbidden", message: "작성자만 받는 사람을 더할 수 있습니다" };
+    if (h.st !== "정상") return { ok: true, gone: true };
+    var staff = staffTable_(), sm = staffMap_(staff);
+    for (var i = 0; i < acc.adds.length; i++) {
+      if (acc.adds[i].req !== rq) continue;
+      return acc.adds[i].ids.join(",") === idsS ? { ok: true, item: item_(h, acc, recs_(h, acc, x), sm) } : bad_("같은 요청 번호로 다른 팀원을 더했습니다 — 다시 골라 주세요");
+    }
+    if (acc.v !== 3 || acc.bad) return bad_("받는 사람을 더할 수 없는 글입니다");
+    if (h.scope === "전체") return bad_("전체 글은 이미 팀원 모두가 봅니다");
+    if (ids.some(function (y) { return y === me.id || !sm[y] || !sm[y].on; })) return bad_("더할 수 없는 팀원이 있습니다 — 다시 골라 주세요");
+    if (ids.some(function (y) { return acc.all.indexOf(y) >= 0; })) return bad_("이미 받는 사람인 팀원이 있습니다 — 다시 골라 주세요");
+    if (acc.all.length + ids.length > HO.TO_MAX) return bad_("받는 사람은 20명까지입니다");
+    var at = stamp_(nowMs_()), check = addCheck_(hid, me.id, rq, idsS);
+    append_(sh, [[hid, me.id, me.name, "더함", at, rq + "|" + idsS + "|" + check]]);
+    x.adds.push({ by: me.id, at: at, req: rq, ids: idsS, check: check });
+    var acc2 = access_(h, x, me.id);
+    return { ok: true, item: item_(h, acc2, recs_(h, acc2, x), sm) };
+  });
+}
+
+// 삭제(공유 취소) — 볼 수 있는지부터(숨은 글은 "없는 글"), 그다음 작성자만
+function withdraw_(me, code, d) {
   if (!isObj_(d)) return bad_("취소 형식이 맞지 않습니다");
   var hid = d.id;
   if (typeof hid !== "string" || !HID_RE.test(hid)) return bad_("글 번호 형식이 맞지 않습니다");
   return locked_(function () {
-    var sh = sheet_("인계"), f = findHo_(sh, hid);
-    if (!f) return bad_("없는 글입니다");
-    if (String(f.r[5]).trim() !== me.id) return { ok: false, error: "forbidden", message: "작성자만 취소할 수 있습니다" };
-    if (String(f.r[8]).trim() === "취소") return { ok: true };
+    if (!sameStaff_(code, me)) return { ok: false, error: "auth" };
+    var sh = sheet_("인계"), f = findHo_(sh, hid), h = f && !f.dup ? hoOf_(f.r) : null;
+    var acc = h ? access_(h, index_(rows_(sheet_("확인"), 6))[hid] || empty_(), me.id) : null;
+    if (!acc) return bad_("없는 글입니다");
+    if (!acc.mine) return { ok: false, error: "forbidden", message: "작성자만 취소할 수 있습니다" };
+    if (h.st === "취소") return { ok: true };
     var rg = sh.getRange(f.row, 9, 1, 2);
     rg.setNumberFormat("@");
     rg.setValues([["취소", stamp_(nowMs_())]]);
     return { ok: true };
   });
+}
+
+// ── 볼 수 있는 글(서버만 가름 — 규칙 n·o) ────────────────────
+
+// 인계 탭 한 줄(16칸) → 글
+function hoOf_(r) {
+  function t(i) { return String(r[i] == null ? "" : r[i]).trim(); }
+  return {
+    id: t(0), at: t(1), date: t(2), time: t(3), place: unguard_(r[4]), sid: t(5), name: unguard_(r[6]), body: unguard_(r[7]), st: t(8),
+    ver: t(10), scope: t(11), toRaw: t(12), urgent: t(13), need: t(14), check: t(15)
+  };
+}
+
+// 판 3 글의 처음 받는 사람 — 범위·받는 사람·긴급·조치 필요·검증 칸이 모두 맞을 때만, 아니면 null(작성자만 — 설계 표 1·2, 결정 9)
+function recipientsOf_(h) {
+  if (h.ver !== "3" || HO.SCOPES.indexOf(h.scope) < 0 || (h.urgent !== "" && h.urgent !== "예") || (h.need !== "" && h.need !== "예")) return null;
+  var to = idList_(h.toRaw.split(","), h.scope === "직접" ? HO.TO_MAX : HO.GROUP_MAX);
+  if (!to || !to.length || to.join(",") !== h.toRaw || to.indexOf(h.sid) >= 0) return null;
+  return h.check === postCell_(h.id, h.sid, h.scope, h.toRaw, h.urgent, h.need) ? to : null;
+}
+
+// 작성자 — 검증 칸 끝의 작성자 지문이 이 줄의 글 번호·F열과 맞을 때만(판 3 "글 검증.작성자 지문", 옛 글은 전환 때 setupSheets가 적은
+// "작성자 지문" 하나). 시트에서 F열을 바꾸거나 다른 줄의 칸을 붙이거나 검증 칸을 지우면 아무도 작성자가 아님 — 본문·글 작업 모두 막힘(감사 지적)
+function ownerOf_(h) {
+  var p = h.check.split(".");
+  return p.length <= 2 && p[p.length - 1] === ownCheck_(h.id, h.sid) ? h.sid : "";
+}
+
+// 보는 사람과 상관없는 글 모양 — 작성자를 확인할 수 없으면 아무도 못 봄. 판 "2"(전환 때 표시한 옛 글 — 새 칸이 비고 검증 칸은 작성자 지문만)는
+// 작성자만(결정 13), 판 3은 작성자·처음 받는 사람·맞는 더함 줄의 팀원, 모르는 판·깨진 판 3은 작성자만(bad). 지금 "사용" 상태는 보지 않음(설계 표 9)
+function shape_(h, x) {
+  var owner = ownerOf_(h);
+  if (!owner) return { v: 3, bad: true, owner: "", to: [], all: [], adds: [] };
+  if (h.ver === "2" && !h.scope && !h.toRaw && !h.urgent && !h.need && h.check.indexOf(".") < 0) return { v: 2, owner: owner, to: [], all: [], adds: [] };
+  var to = recipientsOf_(h);
+  if (!to) return { v: 3, bad: true, owner: owner, to: [], all: [], adds: [] };
+  var all = to.slice(), adds = [], seen = Object.create(null);
+  if (h.scope !== "전체") {
+    x.adds.forEach(function (a) {
+      if (a.by !== owner || seen[a.req] || !REQ_RE.test(a.req) || a.check !== addCheck_(h.id, h.sid, a.req, a.ids)) return;
+      var ids = idList_(a.ids.split(","), HO.TO_MAX);
+      if (!ids || !ids.length || ids.join(",") !== a.ids) return;
+      seen[a.req] = true;
+      ids.forEach(function (y) { if (y !== owner && all.indexOf(y) < 0) all.push(y); });
+      adds.push({ req: a.req, at: a.at, ids: ids });
+    });
+  }
+  return { v: 3, owner: owner, to: to, all: all, adds: adds };
+}
+
+// 이 팀원이 이 글을 볼 수 있는지 — 볼 수 없으면 null, 볼 수 있으면 모양 + mine(검증된 작성자인지)
+function access_(h, x, meId) {
+  var s = shape_(h, x), mine = !!s.owner && s.owner === meId;
+  if (!(mine || (s.v === 3 && !s.bad && (h.scope === "전체" || s.all.indexOf(meId) >= 0)))) return null;
+  s.mine = mine;
+  return s;
+}
+
+// 확인·조치 완료 기록 — 권한이 있던 사람(확인은 받는 사람, 조치 완료는 작성자도)·맞는 시각(글보다 뒤)·이름·메모 길이인 줄만.
+// 확인은 사람마다 가장 이른 한 줄, 조치 완료는 가장 이른 한 건(같은 시각이면 시트에서 앞 줄 — 감사 지적). 옛 글·깨진 글은 기록을 붙이지 않음
+function recs_(h, s, x) {
+  var out = { acks: [], ackBy: Object.create(null), done: null };
+  if (s.v !== 3 || s.bad) return out;
+  var t0 = stampMs_(h.at);
+  if (isNaN(t0)) return out;
+  function good(r) { var t = stampMs_(r.at); return !isNaN(t) && t >= t0 && !!r.name && r.name.length <= HO.NAME_MAX ? t : NaN; }
+  function early(a, b) { return a.t - b.t || a.i - b.i; }
+  x.acks.map(function (a) { return { r: a, t: good(a), i: a.i }; })
+    .filter(function (e) { return !isNaN(e.t) && e.r.sid !== s.owner && s.all.indexOf(e.r.sid) >= 0; }).sort(early)
+    .forEach(function (e) { if (!out.ackBy[e.r.sid]) { out.ackBy[e.r.sid] = true; out.acks.push({ sid: e.r.sid, name: e.r.name, at: e.r.at }); } });
+  var ds = x.dones.map(function (d) { return { r: d, t: good(d), i: d.i }; })
+    .filter(function (e) { return !isNaN(e.t) && e.r.memo.length <= HO.MEMO_MAX && (e.r.sid === s.owner || s.all.indexOf(e.r.sid) >= 0); }).sort(early);
+  if (ds.length) out.done = { sid: ds[0].r.sid, name: ds[0].r.name, at: ds[0].r.at, memo: ds[0].r.memo };
+  return out;
+}
+
+function isOpen_(h, s, rc) { return s.v === 3 && !s.bad && h.need === "예" && !rc.done; }
+
+function byAt_(a, b) { return a.h.at < b.h.at ? 1 : a.h.at > b.h.at ? -1 : 0; }
+
+// 목록 항목 — 받는 사람은 이름과 지금 "사용"인지(표시용), 확인·조치 완료는 recs_가 고른 것
+function item_(h, acc, rc, sm) {
+  var v3 = acc.v === 3 && !acc.bad;
+  return {
+    id: h.id, at: h.at, date: h.date, time: h.time, place: h.place, sid: h.sid, name: h.name, body: h.body,
+    v: acc.v, bad: !!acc.bad, scope: v3 ? h.scope : "", urgent: v3 && h.urgent === "예", need: v3 && h.need === "예",
+    to: acc.all.map(function (y) { var s = sm[y]; return { id: y, name: s ? s.name : "", on: !!(s && s.on) }; }),
+    adds: acc.adds.map(function (a) { return { at: a.at, ids: a.ids }; }),
+    acks: rc.acks.slice(), done: rc.done
+  };
+}
+
+// 글 하나의 목록 항목(올리기 응답) — 확인 탭을 다시 읽어 목록과 같은 모양으로
+function itemFor_(h, me, staff) {
+  var x = index_(rows_(sheet_("확인"), 6))[h.id] || empty_(), acc = access_(h, x, me.id);
+  return acc ? item_(h, acc, recs_(h, acc, x), staffMap_(staff || staffTable_())) : null;
+}
+
+// 확인 탭 → 글마다 확인·조치 완료 후보(시트 줄 순서 i)·더함 줄 — 고르기·검사는 recs_·shape_가
+function index_(rs) {
+  var m = Object.create(null);
+  for (var i = 0; i < rs.length; i++) {
+    var a = rs[i], hid = String(a[0]).trim(), sid = String(a[1]).trim(), kind = String(a[3]).trim(), at = String(a[4]).trim();
+    if (!HID_RE.test(hid) || !SID_RE.test(sid)) continue;
+    var x = m[hid] || (m[hid] = empty_());
+    if (kind === "확인") x.acks.push({ sid: sid, name: unguard_(a[2]).trim(), at: at, i: i });
+    else if (kind === "조치 완료") x.dones.push({ sid: sid, name: unguard_(a[2]).trim(), at: at, memo: unguard_(a[5]).trim(), i: i });
+    else if (kind === "더함") {
+      var p = String(a[5]).trim().split("|");
+      if (p.length === 3) x.adds.push({ by: sid, at: at, req: p[0], ids: p[1], check: p[2] });
+    }
+  }
+  return m;
+}
+
+function empty_() { return { acks: [], dones: [], adds: [] }; }
+
+// 인계 탭에서 같은 글 번호가 여러 줄이면 그 번호들(시트에서 A열을 복사한 경우 — 기록을 어느 글에도 붙이지 않음, 감사 지적)
+function dupIds_(ho) {
+  var n = Object.create(null), d = Object.create(null);
+  ho.forEach(function (r) { var id = String(r[0]).trim(); if (id) { n[id] = (n[id] || 0) + 1; if (n[id] > 1) d[id] = true; } });
+  return d;
+}
+
+// 사감 탭 — ID가 표에서 하나뿐이고 이름이 맞는 줄만(같은 ID 두 줄은 둘 다 뺌 — 설계 표 7)
+function staffTable_() {
+  var rs = rows_(sheet_("사감"), 6), n = idCount_(rs), out = [];
+  for (var i = 0; i < rs.length; i++) {
+    var r = rs[i], id = String(r[0]).trim(), name = unguard_(r[1]).trim();
+    if (!SID_RE.test(id) || n[id] !== 1 || !name || name.length > HO.NAME_MAX) continue;
+    out.push({ id: id, name: name, on: String(r[3]).trim() === "사용", team: teamOf_(r[5]) });
+  }
+  return out;
+}
+
+function idCount_(rs) {
+  var n = Object.create(null);
+  rs.forEach(function (r) { var id = String(r[0]).trim(); if (id) n[id] = (n[id] || 0) + 1; });
+  return n;
+}
+
+function teamOf_(v) { var t = unguard_(v).trim(); return HO.TEAMS.indexOf(t) >= 0 ? t : ""; }
+
+function staffMap_(staff) {
+  var m = Object.create(null);
+  staff.forEach(function (s) { m[s.id] = s; });
+  return m;
+}
+
+// 묶음(전체·사감·교사)의 받는 사람 — 지금 "사용"인 팀원, 작성자 뺌, 번호순
+function groupOf_(staff, scope, meId) {
+  return sidSort_(staff.filter(function (s) { return s.on && s.id !== meId && (scope === "전체" || s.team === scope); }).map(function (s) { return s.id; }));
+}
+
+function activeIn_(staff, id) { return staff.some(function (s) { return s.id === id && s.on; }); }
+
+// 사감 ID 목록 — 배열·모양·겹침 없음·개수(0~max)를 확인한 뒤 번호순, 아니면 null
+function idList_(a, max) {
+  if (!Array.isArray(a) || a.length > max) return null;
+  var seen = Object.create(null);
+  for (var i = 0; i < a.length; i++) {
+    if (typeof a[i] !== "string" || !SID_RE.test(a[i]) || seen[a[i]]) return null;
+    seen[a[i]] = true;
+  }
+  return sidSort_(a);
+}
+
+function sidSort_(a) { return a.slice().sort(function (p, q) { return Number(p.slice(1)) - Number(q.slice(1)) || (p < q ? -1 : p > q ? 1 : 0); }); }
+
+// 검증 값 — 서버만 씀. 시트에서 손댄 글·더함 줄은 맞지 않게 되어 작성자만 봄(설계 결정 9)
+function check_(parts) { return hex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, parts.join("\u001f"), Utilities.Charset.UTF_8)).slice(0, 16); }
+
+function postCheck_(id, sid, scope, toS, ur, nd) { return check_(["글", id, sid, "3", scope, toS, ur, nd]); }
+
+// 작성자 지문 — 검증 칸 뒤쪽("글 검증.작성자 지문"). 범위·받는 사람만 바뀌면 앞쪽만 어긋나 작성자는 계속 봄(결정 9), F열이 바뀌면 뒤쪽도 어긋남
+function ownCheck_(id, sid) { return check_(["작성자", id, sid]); }
+
+function postCell_(id, sid, scope, toS, ur, nd) { return postCheck_(id, sid, scope, toS, ur, nd) + "." + ownCheck_(id, sid); }
+
+function addCheck_(hid, sid, rq, idsS) { return check_(["더함", hid, sid, rq, idsS]); }
+
+// 운영자가 고치는 탭(문장·분류 — 팀원 모두에게 내보냄)의 둘째 줄부터 ncol칸 — 한 번 읽기(고급 Sheets 서비스, 수식 칸은 수식 글 그대로 옴)로
+// 글자 칸은 글자, 수식·글자 아닌 칸은 null, 빈 칸은 "". 표시값과 수식 여부를 따로 읽으면 그 사이 칸이 바뀌어 수식 결과가 나갈 수 있음(감사 지적)
+function literalRows_(name, ncol) {
+  var res = Sheets.Spreadsheets.Values.get(sheetId_(), "'" + name + "'!A2:" + String.fromCharCode(64 + ncol), { valueRenderOption: "FORMULA" });
+  return (res && Array.isArray(res.values) ? res.values : []).map(function (r) {
+    var out = [];
+    for (var j = 0; j < ncol; j++) {
+      var v = Array.isArray(r) ? r[j] : undefined;
+      out.push(v === undefined || v === "" ? "" : typeof v === "string" && v.charAt(0) !== "=" ? unguard_(v) : null);
+    }
+    return out;
+  });
+}
+
+// 자주 쓰는 문장 — 운영자만 시트에서 고침(앱에 고치는 길 없음). 글자 칸만(수식 칸은 건너뜀), 분류 10자·문장 100자·분류 8개·문장 40개까지,
+// 탭을 못 읽으면 빈 목록(설계 표 40)
+function phrases_() {
+  try {
+    var rs = literalRows_("문장", 2);
+    var out = [], cats = Object.create(null), nc = 0, seen = Object.create(null);
+    for (var i = 0; i < rs.length && out.length < HO.PH_COUNT; i++) {
+      if (rs[i][0] === null || rs[i][1] === null) continue;
+      var c = rs[i][0].trim(), t = rs[i][1].trim();
+      if (!c || !t || c.length > HO.PH_CAT_MAX || t.length > HO.PH_MAX || seen[c + "\u0001" + t]) continue;
+      if (!cats[c]) {
+        if (nc >= HO.PH_CATS) continue;
+        cats[c] = true;
+        nc++;
+      }
+      seen[c + "\u0001" + t] = true;
+      out.push({ cat: c, text: t });
+    }
+    return out;
+  } catch (e) {
+    console.error("문장 탭을 읽지 못했습니다");
+    return [];
+  }
 }
 
 // ── 공용 파일(장부는 드라이브 폴더 자체) ────────────────────
@@ -254,7 +577,7 @@ function filePut_(me, code, d, rest) {
       else if (!(rec && rec.indexOf("done:") === 0)) cache.remove(key);
       freeSlot_(cache, me, slot);
       return { ok: true };
-    });
+    }, true);
   }
   return r;
 }
@@ -321,7 +644,7 @@ function fileGet_(me, code, d) {
     else {
       var b64 = Utilities.base64Encode(w.bytes), n = w.bytes.length;
       // 받은 양 기록·자리 풀기 — 기록하지 못하면 내용을 싣지 않음(다시 누를 수 있는 busy)
-      var acc = locked_(function () { freeSlot_(cache, me, slot, n); return { ok: true }; });
+      var acc = locked_(function () { freeSlot_(cache, me, slot, n); return { ok: true }; }, true);
       freed = acc.ok;
       if (!acc.ok) r = acc;
       // 응답을 만들기 직전 — 읽기·인코딩·잠금 대기 동안 "중지"됐거나 휴지통에 들어갔으면 싣지 않음
@@ -330,7 +653,7 @@ function fileGet_(me, code, d) {
       else r = { ok: true, name: w.name, size: n, b64: b64 };
     }
   } finally {
-    if (!freed) locked_(function () { freeSlot_(cache, me, slot, 0); return { ok: true }; });
+    if (!freed) locked_(function () { freeSlot_(cache, me, slot, 0); return { ok: true }; }, true);
   }
   return r;
 }
@@ -444,10 +767,12 @@ function oldCats_(fid, cats) {
   return { cats: out, more: more || !!tok };
 }
 
+// 공용 파일 분류 — 문장 탭과 같이 글자 칸만(수식 칸은 건너뜀)
 function cats_() {
-  var rs = rows_(sheet_("분류"), 1), out = [], seen = Object.create(null);
+  var rs = literalRows_("분류", 1), out = [], seen = Object.create(null);
   for (var i = 0; i < rs.length && out.length < HO.CAT_COUNT; i++) {
-    var c = unguard_(rs[i][0]).trim();
+    if (rs[i][0] === null) continue;
+    var c = rs[i][0].trim();
     if (!c || c.length > HO.CAT_NAME_MAX || seen[c]) continue;
     seen[c] = true;
     out.push(c);
@@ -515,27 +840,85 @@ function busy_(msg) { return { ok: false, error: "busy", message: msg }; }
 
 // ── 운영자가 편집기에서 실행하는 함수 ───────────────────────
 
+// 쓰기 잠금 안에서 — 옛 판 서버가 처리 중인 글 쓰기가 옛 판 표시(markOld_)와 섞이지 않게(그 요청이 끝난 뒤 읽음 — 감사 지적)
 function setupSheets() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) throw new Error("다른 작업 중입니다 — 잠시 뒤 다시 실행하세요");
+  try {
+    setup_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function setup_() {
   var ss = SpreadsheetApp.getActive();
+  // 모든 탭의 머리줄을 먼저 검사 — 하나라도 다르면 아무것도 고치지 않고 멈춤(설계 표 39). 옛 판(앞부분이 같고 뒤가 빔)은 새 칸 이름을 붙임
+  var plan = Object.keys(HO.SHEETS).map(function (name) {
+    var head = HO.SHEETS[name], sh = ss.getSheetByName(name), how = sh ? headState_(sh, name, head) : "new";
+    if (!how) throw new Error("'" + name + "' 시트 첫 줄이 정해진 머리줄과 다릅니다 — 새 시트에서 다시 하세요");
+    if (how === "dirty") throw new Error("'" + name + "' 시트의 새로 쓸 칸(옛 머리줄 오른쪽)에 이미 값이 있습니다 — 그 칸을 확인해 옮기거나 지운 뒤 다시 하세요");
+    return { name: name, head: head, sh: sh, how: how };
+  });
   ss.setSpreadsheetTimeZone("Asia/Seoul");
-  Object.keys(HO.SHEETS).forEach(function (name) {
-    var head = HO.SHEETS[name], sh = ss.getSheetByName(name), fresh = !sh;
-    if (!sh) sh = ss.insertSheet(name);
+  plan.forEach(function (p) {
+    var sh = p.sh || ss.insertSheet(p.name), head = p.head;
+    if (sh.getMaxColumns() < head.length) sh.insertColumnsAfter(sh.getMaxColumns(), head.length - sh.getMaxColumns());
     ensureRows_(sh, 2);
     sh.getRange(1, 1, sh.getMaxRows(), head.length).setNumberFormat("@");
-    var hr = sh.getRange(1, 1, 1, head.length), cur = hr.getDisplayValues()[0];
-    if (cur.join("") === "") hr.setValues([head]);
-    else if (cur.join("\u0001") !== head.join("\u0001")) throw new Error("'" + name + "' 시트 첫 줄이 정해진 머리줄과 다릅니다 — 새 시트에서 다시 하세요");
+    // 옛 판 인계 글에 판 "2"를 먼저 적고 머리줄은 그 뒤에 — 중간에 멈추면 다음 실행이 다시 옛 판으로 보고 이어 함(설계 표 1)
+    if (p.how === "old" && p.name === "인계") markOld_(sh);
+    if (p.how !== "same") sh.getRange(1, 1, 1, head.length).setValues([head]);
     sh.setFrozenRows(1);
-    // 분류는 새로 만들 때만 처음 값(운영자가 지운 분류를 다시 채우지 않음)
-    if (fresh && name === "분류") append_(sh, HO.CATS_FIRST.map(function (c) { return [c]; }));
+    // 분류·문장은 탭을 새로 만들 때만 처음 값(운영자가 지운 것을 다시 채우지 않음)
+    if (p.how === "new" && p.name === "분류") append_(sh, HO.CATS_FIRST.map(function (c) { return [c]; }));
+    if (p.how === "new" && p.name === "문장") append_(sh, HO.PH_FIRST);
   });
   statusRule_(ss);
   // 공용 폴더 — 이 스크립트가 만든 폴더가 살아 있으면 그대로, 아니면(처음·복사본·휴지통) 새로
   var fid = folder_() || String(Drive.Files.create({ name: HO.FOLDER_NAME, mimeType: HO.FOLDER_MIME }).id);
   // 웹 앱·트리거가 열 시트·폴더는 모든 준비가 끝난 뒤에만 적는다(중간에 멈추면 기존 연결 그대로, 다른 속성은 지우지 않음)
-  PropertiesService.getScriptProperties().setProperties({ sheetId: ss.getId(), sheetScript: ScriptApp.getScriptId(), fileFolder: fid, fileFolderScript: ScriptApp.getScriptId() });
+  // board "3" — 판 3 시트 준비를 마쳤다는 표시. 이것이 없으면 웹 앱은 모든 요청을 점검 중으로 멈춤(새 코드를 배포한 뒤 이 함수 전까지)
+  PropertiesService.getScriptProperties().setProperties({ sheetId: ss.getId(), sheetScript: ScriptApp.getScriptId(), fileFolder: fid, fileFolderScript: ScriptApp.getScriptId(), board: "3" });
   Logger.log("시트·공용 파일 폴더 준비를 마쳤습니다");
+}
+
+// 머리줄 상태 — "same"(그대로)·"blank"(비었음)·"old"(옛 판: 앞부분이 같고 뒤가 빔)·"dirty"(옛 판인데 새로 쓸 칸에 값), 그 밖은 ""(멈춤)
+function headState_(sh, name, head) {
+  var cur = sh.getRange(1, 1, 1, Math.min(head.length, sh.getMaxColumns())).getDisplayValues()[0].map(function (v) { return String(v).trim(); });
+  while (cur.length < head.length) cur.push("");
+  if (cur.join("") === "") return "blank";
+  if (cur.join("\u0001") === head.join("\u0001")) return "same";
+  var k = HO.OLD_HEAD[name];
+  if (!(k && cur.slice(0, k).join("\u0001") === head.slice(0, k).join("\u0001") && cur.slice(k).join("") === "")) return "";
+  // 옛 판의 새로 쓸 칸(k+1열부터)이 비었는지 — 운영 메모 등 값이 있으면 멈춤. 인계 탭 판 칸(K열)의 "2"만은 앞선 실행이 판 표시를 적고
+  // 머리줄 전에 멈춘 중간 상태라 허용(감사 지적)
+  var last = sh.getLastRow(), w = Math.min(head.length, sh.getMaxColumns());
+  if (last < 2 || w <= k) return "old";
+  var rs = sh.getRange(2, 1, last - 1, w).getDisplayValues();
+  for (var i = 0; i < rs.length; i++) {
+    var r = rs[i].map(function (v) { return String(v).trim(); });
+    for (var j = k; j < r.length; j++) if (r[j] && !(name === "인계" && midOld_(r, j))) return "dirty";
+  }
+  return "old";
+}
+
+// 앞선 setupSheets가 옛 글 표시(markOld_)를 적고 머리줄 전에 멈춘 중간 상태의 칸 — 판 칸 "2", 검증 칸은 그 줄의 작성자 지문(판이 "2"일 때만)
+function midOld_(r, j) {
+  return r[10] === "2" && (j === 10 || (j === 15 && r[15] === ownCheck_(r[0], r[5])));
+}
+
+// 옛 판 인계 글(번호가 있는 줄)에 판 "2"와 작성자 지문 — 옛 글은 작성자만 봄(결정 13). 지문은 전환 때 이 줄의 번호·F열로 적는 기록이라, 뒤에
+// 시트에서 F열을 바꾸거나 다른 줄의 판·검증 칸을 붙이면 아무도 못 봄(감사 지적). 이 표시가 없는 줄은 옛 글로 보지 않음(작성자도 못 봄)
+function markOld_(sh) {
+  var last = sh.getLastRow();
+  if (last < 2) return;
+  var cur = sh.getRange(2, 1, last - 1, 16).getDisplayValues(), rg = sh.getRange(2, 11, last - 1, 6);
+  rg.setNumberFormat("@");
+  rg.setValues(cur.map(function (r) {
+    var id = String(r[0]).trim();
+    return id ? ["2", "", "", "", "", ownCheck_(id, String(r[5]).trim())] : r.slice(10, 16).map(guard_);
+  }));
 }
 
 function issueCodes() {
@@ -603,22 +986,49 @@ function installCleanupTrigger() {
   Logger.log("매일 새벽 3시 정리를 설치했습니다");
 }
 
+// 점검 모드 — 되돌리기는 옛 버전이 아니라 이것으로(옛 서버는 판 3 비공개 글을 모두에게 보임 — 설계 결정 10).
+// 판 3 시트 준비(setupSheets의 board "3") 전에도 점검 중 — 새 코드를 배포하면 옛 판 서버는 새 요청을 받지 않고, 처리 중이던 요청이 끝난 뒤
+// setupSheets가 옛 글을 표시함(옛 글 표시 뒤에 옛 판 글이 들어오지 않게 — 감사 지적, README 전환 순서)
+function maintOn_() {
+  var p = PropertiesService.getScriptProperties();
+  return p.getProperty("maintenance") === "1" || p.getProperty("board") !== "3";
+}
+
+function maint_() { return { ok: false, error: "maint", message: "점검 중입니다 — 잠시 뒤 다시 됩니다" }; }
+
+function maintenanceOn() {
+  PropertiesService.getScriptProperties().setProperty("maintenance", "1");
+  Logger.log("점검 모드를 켰습니다 — 모든 앱 요청이 '점검 중'으로 멈춥니다. 시트는 그대로입니다");
+}
+
+function maintenanceOff() {
+  PropertiesService.getScriptProperties().deleteProperty("maintenance");
+  Logger.log("점검 모드를 껐습니다");
+}
+
 // ── 보관 정리(1년) ──────────────────────────────────────────
 
 function cleanup_(force) {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(30000)) throw new Error("다른 작업 중입니다 — 다음 정리 때 다시 합니다");
   try {
+    sheetId_();
+    if (PropertiesService.getScriptProperties().getProperty("board") !== "3") throw new Error("판 3 시트 준비 전입니다 — 편집기에서 setupSheets를 실행하세요");
     var cut = nowMs_() - HO.KEEP_DAYS * DAY_MS;
-    var hs = sheet_("인계"), hr = rows_(hs, 10), gone = Object.create(null), delH = [];
+    var hs = sheet_("인계"), hr = rows_(hs, 16), as = sheet_("확인"), ar = rows_(as, 6);
+    var ix = index_(ar), dup = dupIds_(hr), gone = Object.create(null), keep = Object.create(null), delH = [], delA = [];
     for (var i = 0; i < hr.length; i++) {
-      var at = stampMs_(hr[i][1]);
-      if (!isNaN(at) && at < cut) { delH.push(i + 2); gone[String(hr[i][0]).trim()] = true; }
+      var h = hoOf_(hr[i]), at = stampMs_(h.at);
+      // 판 3의 정상 미조치 글은 1년이 지나도 지우지 않음(설계 표 17) — 완료는 목록과 같은 검증(recs_)으로 확인된 것만, 확인할 수 없으면
+      // (깨진 글·같은 번호 여러 줄) 미조치로 보고 남김(감사 지적)
+      var s = dup[h.id] ? null : shape_(h, ix[h.id] || empty_());
+      var open = h.ver === "3" && h.st === "정상" && h.need === "예" && !(s && recs_(h, s, ix[h.id] || empty_()).done);
+      if (!isNaN(at) && at < cut && !open) { delH.push(i + 2); gone[h.id] = true; } else keep[h.id] = true;
     }
-    // 확인 기록은 지우기로 정한 인계의 것만(부모가 남거나 없는 확인은 둠)
-    var as = sheet_("확인"), ar = rows_(as, 6), delA = [];
+    // 확인·더함 기록은 지우기로 정한 인계의 것만(부모가 남거나 없는 기록은 둠)
     for (var j = 0; j < ar.length; j++) {
-      if (gone[String(ar[j][0]).trim()]) delA.push(j + 2);
+      var hid = String(ar[j][0]).trim();
+      if (gone[hid] && !keep[hid]) delA.push(j + 2);
     }
     capCheck_("인계", delH.length, hr.length, force);
     capCheck_("확인", delA.length, ar.length, force);
@@ -709,14 +1119,20 @@ function parseReq_(raw) {
   }
 }
 
-function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+// 모든 응답에 판 번호 — 앱은 proto 3이 없는 응답(옛 서버)으로는 캐시·보낼 목록을 바꾸지 않음(설계 표 36)
+function out_(o) { o.proto = HO.PROTO; return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
 
 function bad_(msg) { return { ok: false, error: "bad", message: msg }; }
 
 // 웹 앱·트리거에서는 getActive를 쓸 수 없다고 보고 쓰지 않는다 — setupSheets가 적어 둔 시트를 ID로 연다
-function ss_() {
+function sheetId_() {
   var p = PropertiesService.getScriptProperties(), id = p.getProperty("sheetId");
   if (!id || p.getProperty("sheetScript") !== ScriptApp.getScriptId()) throw new Error("시트 연결이 없습니다 — 편집기에서 setupSheets를 실행하세요");
+  return id;
+}
+
+function ss_() {
+  var id = sheetId_();
   try {
     return SpreadsheetApp.openById(id);
   } catch (e) {
@@ -735,8 +1151,9 @@ function rows_(sh, ncol) {
   return last < 2 ? [] : sh.getRange(2, 1, last - 1, ncol).getDisplayValues();
 }
 
+// 코드가 표에서 한 줄에만 있고, 그 줄의 사감 ID도 표에서 하나뿐일 때만(설계 표 7)
 function findStaff_(code) {
-  var rs = rows_(sheet_("사감"), 5), hit = null, n = 0;
+  var rs = rows_(sheet_("사감"), 6), hit = null, n = 0, ids = idCount_(rs);
   for (var i = 0; i < rs.length; i++) {
     var c = normCode_(unguard_(rs[i][2]));
     if (!CODE_RE.test(c)) continue;
@@ -744,14 +1161,19 @@ function findStaff_(code) {
   }
   if (n !== 1) return null;
   var id = String(hit[0]).trim(), name = unguard_(hit[1]).trim(), st = String(hit[3]).trim();
-  if (!SID_RE.test(id) || !name || name.length > HO.NAME_MAX || st !== "사용") return null;
-  return { id: id, name: name };
+  if (!SID_RE.test(id) || ids[id] !== 1 || !name || name.length > HO.NAME_MAX || st !== "사용") return null;
+  return { id: id, name: name, team: teamOf_(hit[5]) };
 }
 
+// 글 번호의 줄 — 없으면 null, 시트에서 같은 번호가 여러 줄이면 { dup: true }(어느 줄도 고치거나 기록을 붙이지 않음)
 function findHo_(sh, hid) {
-  var rs = rows_(sh, 10);
-  for (var i = 0; i < rs.length; i++) if (String(rs[i][0]).trim() === hid) return { row: i + 2, r: rs[i] };
-  return null;
+  var rs = rows_(sh, 16), hit = null;
+  for (var i = 0; i < rs.length; i++) {
+    if (String(rs[i][0]).trim() !== hid) continue;
+    if (hit) return { dup: true };
+    hit = { row: i + 2, r: rs[i] };
+  }
+  return hit;
 }
 
 function ensureRows_(sh, last) {
@@ -767,10 +1189,12 @@ function append_(sh, rows) {
   rg.setValues(rows.map(function (r) { return r.map(guard_); }));
 }
 
-function locked_(fn) {
+// release — 자리·기록 풀기(점검 중에도 함 — 점검은 새 쓰기만 막음)
+function locked_(fn, release) {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) return { ok: false, error: "busy", message: "서버가 바쁩니다 — 잠시 뒤 다시 보냅니다" };
   try {
+    if (!release && maintOn_()) return maint_();
     var r = fn();
     SpreadsheetApp.flush();
     return r;
@@ -784,6 +1208,9 @@ function statusRule_(ss) {
   ensureRows_(sh, 2);
   var rule = SpreadsheetApp.newDataValidation().requireValueInList(["사용", "중지"], true).setAllowInvalid(false).build();
   sh.getRange(2, 4, sh.getMaxRows() - 1, 1).setDataValidation(rule);
+  // 소속(사감·교사) — 비우면 "소속 없음"(팀원 판 셋째 줄, 소속 묶음 보내기에서 빠짐)
+  var team = SpreadsheetApp.newDataValidation().requireValueInList(HO.TEAMS, true).setAllowInvalid(false).build();
+  sh.getRange(2, 6, sh.getMaxRows() - 1, 1).setDataValidation(team);
 }
 
 function maxStaffNo_(ids) {
@@ -793,8 +1220,12 @@ function maxStaffNo_(ids) {
     if (SID_RE.test(s)) m = Math.max(m, Number(s.slice(1)));
   }
   Object.keys(ids).forEach(see);
-  rows_(sheet_("인계"), 10).forEach(function (r) { see(r[5]); });
-  rows_(sheet_("확인"), 6).forEach(function (r) { see(r[1]); });
+  // 작성자·받는 사람 칸·더함 줄의 ID까지 — 지운 사감의 번호를 새 사람에게 다시 주지 않음(설계 표 8)
+  rows_(sheet_("인계"), 16).forEach(function (r) { see(r[5]); String(r[12]).split(",").forEach(see); });
+  rows_(sheet_("확인"), 6).forEach(function (r) {
+    see(r[1]);
+    if (String(r[3]).trim() === "더함") String(String(r[5]).split("|")[1] || "").split(",").forEach(see);
+  });
   return m;
 }
 

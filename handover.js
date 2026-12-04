@@ -2,13 +2,17 @@
 (function(root){"use strict";
 
 // 저장 키·서버 작업 이름은 옛 이름 그대로(내부 이름 — 화면에 안 보이고, 바꾸면 설치된 태블릿·시트를 옮겨야 함)
-// 보낼 목록만 새 열쇠(결정 11) — 옛 판(v1) 열쇠의 항목은 켤 때 못 보낸 글로 옮기고, 열린 옛 판 탭은 새 목록을 건드리지 못함
-const K={cfg:"handover_cfg_v1",cache:"handover_cache_v1",outbox:"handover_outbox_v2",outbox1:"handover_outbox_v1",shared:"handover_shared_v1",failed:"handover_failed_v1",failed2:"handover_failed_v2",bad:"handover_outbox_bad_v1",draft:"handover_draft_v1"};
-const LIM={body:2000,place:30,memo:200,name:40,cache:200,outbox:50,outboxWd:100,failed:50,failedPosts:20,listDays:14,unreadDays:7,timeout:15000,fileTimeout:180000,interval:600000,visibleGap:120000,rerun:3,popupDelay:1500,popTries:40,msg:80,file:10485760,fileName:100,cat:20,cats:20,oldCats:50,page:100,revoke:60000};
-const PROTO=2;
+// 판 3(받는 사람 고르기): 보낼 목록·받아 둔 목록·초안은 새 열쇠 — 켤 때 옛 보낼 목록(v2)·초안(v1)은 옮기고, 옛 받아 둔 목록(v1, 범위 정보 없음)은 지움
+// 옛 판(v1) 보낼 목록은 지금처럼 못 보낸 글로 옮김. block = 인증이 막힌 연결 번호(받아 둔 목록을 다시 열지 않음·다른 탭에 알림)
+const K={cfg:"handover_cfg_v1",cache:"handover_cache_v2",cache1:"handover_cache_v1",outbox:"handover_outbox_v3",outbox2:"handover_outbox_v2",outbox1:"handover_outbox_v1",shared:"handover_shared_v1",
+  failed:"handover_failed_v1",failed2:"handover_failed_v2",bad:"handover_outbox_bad_v1",draft:"handover_draft_v2",draft1:"handover_draft_v1",block:"handover_block_v1"};
+const LIM={body:2000,place:30,memo:200,name:40,cache:400,openMax:150,to:20,team:200,phCat:10,ph:100,phCats:8,phCount:40,outbox:50,outboxWd:100,failed:50,failedPosts:20,listDays:14,unreadDays:7,
+  timeout:15000,fileTimeout:180000,interval:600000,visibleGap:120000,rerun:3,popupDelay:1500,popTries:40,msg:80,file:10485760,fileName:100,cat:20,cats:20,oldCats:50,page:100,revoke:60000,nameShow:5};
+const PROTO=3;
+const SCOPES=["전체","사감","교사","직접"];
+const TEAMS=["사감","교사"];
 const EXTS=["hwp","hwpx","pdf","doc","docx","xls","xlsx","ppt","pptx","txt","csv","jpg","jpeg","png","gif"];
 const URL_RE=/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]{10,200}\/exec$/;
-const CF_RE=/^[0-9a-f]{8}$/;
 const SV_RE=/^[0-9a-f]{16}$/;
 const HEX64_RE=/^[0-9a-f]{64}$/;
 const CODE_RE=/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{12}$/;
@@ -21,7 +25,9 @@ const DATE_RE=/^\d{4}-\d{2}-\d{2}$/;
 const TIME_RE=/^([01]\d|2[0-3]):[0-5]\d$/;
 const STAMP_RE=/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+09:00$/;
 const DAY_MS=864e5, KST=9*3600e3;
-const GUIDE="공유한 글과 파일은 사감 모두와 운영자(시트·드라이브)가 봅니다. 학생 이름·개인정보는 꼭 필요할 때만 쓰세요.";
+const GUIDE="글은 올릴 때 고른 사람만 봅니다(전체를 고르면 모두). 공용 파일은 팀원 모두가 보고, 운영자는 시트·드라이브에서 모두 봅니다. 학생 이름·개인정보는 꼭 필요할 때만 쓰세요.";
+const PROTO_MSG="앱을 새로 고쳐 주세요 — 서버 판이 바뀌었습니다(보낼 글은 그대로 남아 있습니다)";
+const NO_TEAM="새로 받기 뒤에 쓸 수 있습니다";
 const READ_FAIL="못 보낸 글을 읽지 못했습니다 — 급한 일은 말로 전달하세요";
 const NO_LOCKS="이 브라우저에서는 글을 쓸 수 없습니다 — 크롬을 최신으로 업데이트해 주세요";
 const NO_LOCKS2="이 브라우저에서는 글 쓰기·확인·삭제를 할 수 없습니다(보기만) — 크롬을 최신으로 업데이트해 주세요";
@@ -41,19 +47,15 @@ const CSS=[
 ".ho-acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}",
 ".ho-bar{display:flex;align-items:center;gap:8px;margin-bottom:10px}",
 ".ho-status{flex:1;font-size:13px;color:var(--sub,#64748b)}",
-".ho-filter{display:flex;align-items:center;gap:8px;font-size:14px;margin-bottom:10px;cursor:pointer}",
 ".ho-box{border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:13px}",
 ".ho-box.warn{background:#fef3c7;color:#92400e}",
 ".ho-box.bad{background:#fee2e2;color:#991b1b}",
 ".ho-fail{border-top:1px solid rgba(153,27,27,.2);padding-top:8px;margin-top:8px;word-break:break-word}",
 ".ho-empty{text-align:center;color:var(--sub,#64748b);padding:24px 0;font-size:14px}",
 ".ho-pop-text{font-size:17px;font-weight:700;text-align:center;padding:8px 0}",
-".ho-tabs{display:flex;gap:8px;margin-bottom:12px}",
-".ho-tab{flex:1;height:42px;border-radius:10px;border:1px solid var(--line,#e5e7eb);background:#fff;font-size:15px;font-weight:800;color:var(--sub,#64748b)}",
-".ho-tab.on{background:#0f766e;border-color:#0f766e;color:#fff}",
 ".ho-compose,.ho-up{border:1px solid var(--line,#e5e7eb);border-radius:12px;padding:12px;margin-bottom:12px;background:#f8fafc}",
-".ho-compose textarea{display:block;width:100%;min-height:120px;box-sizing:border-box;font-size:15px;padding:10px;border-radius:8px;border:1px solid var(--line,#e5e7eb);resize:vertical}",
-".ho-compose input,.ho-up select,.ho-up input{display:block;width:100%;box-sizing:border-box;min-height:38px;font-size:14px;padding:4px 10px;border-radius:8px;border:1px solid var(--line,#e5e7eb);margin-top:8px;background:#fff}",
+".ho-compose textarea{display:block;width:100%;min-height:120px;box-sizing:border-box;font-size:15px;font-family:inherit;padding:10px;border-radius:8px;border:1px solid var(--line,#e5e7eb);resize:vertical}",
+".ho-compose input,.ho-up select,.ho-up input{display:block;width:100%;box-sizing:border-box;min-height:38px;font-size:14px;font-family:inherit;padding:4px 10px;border-radius:8px;border:1px solid var(--line,#e5e7eb);margin-top:8px;background:#fff}",
 ".ho-cmsg{font-size:13px;font-weight:700;color:#991b1b;margin-top:6px}",
 ".ho-cmsg:empty{display:none}",
 ".ho-chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}",
@@ -62,7 +64,58 @@ const CSS=[
 ".ho-chip.old{border-style:dashed}",
 ".ho-file{display:flex;align-items:center;gap:10px;border:1px solid var(--line,#e5e7eb);border-radius:10px;padding:10px;margin-bottom:8px;background:#fff}",
 ".ho-fmain{flex:1;min-width:0}",
-".ho-fname{font-size:15px;font-weight:700;word-break:break-all;color:var(--ink,#0f172a)}"
+".ho-fname{font-size:15px;font-weight:700;word-break:break-all;color:var(--ink,#0f172a)}",
+// 전체 화면 업무 보드(관리일지를 덮음, ✕로 닫으면 관리일지 그대로)
+".ov.ho-full{align-items:stretch;background:var(--bg,#eef2f7);backdrop-filter:none}",
+".ho-board{position:relative;display:flex;flex-direction:column;width:100%;height:100%;background:var(--bg,#eef2f7)}",
+".ho-head{display:flex;align-items:center;gap:8px;padding:10px 14px;background:#0f766e;color:#fff;flex:0 0 auto}",
+".ho-head h3{margin:0;font-size:19px;font-weight:800;flex:0 0 auto;letter-spacing:-.3px}",
+".ho-who{font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}",
+".ho-stat{flex:1 1 auto;font-size:12px;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;opacity:.9}",
+".ho-hbtn{height:36px;padding:0 12px;border:none;border-radius:10px;background:rgba(255,255,255,.22);color:#fff;font-weight:800;font-size:14px;flex:0 0 auto}",
+".ho-head .x{background:rgba(255,255,255,.22);color:#fff;flex:0 0 auto}",
+".ho-band{background:#fee2e2;color:#991b1b;font-weight:800;font-size:14px;padding:8px 14px;flex:0 0 auto}",
+".ho-band:empty{display:none}",
+".ho-main{position:relative;flex:1 1 auto;overflow-y:auto;padding:0 14px 96px;-webkit-overflow-scrolling:touch}",
+".ho-fbar{position:sticky;top:0;z-index:2;display:flex;flex-wrap:nowrap;gap:6px;align-items:center;padding:10px 0 8px;background:var(--bg,#eef2f7)}",
+".ho-fbtn{height:38px;padding:0 12px;border-radius:19px;border:1.5px solid var(--line,#e5e7eb);background:#fff;font-size:14px;font-weight:800;color:var(--ink,#0f172a);flex:0 0 auto;white-space:nowrap}",
+".ho-fbtn.on{background:#0f766e;border-color:#0f766e;color:#fff}",
+".ho-fbtn.sel{background:#ccfbf1;border-color:#0f766e;color:#0f766e;max-width:160px;overflow:hidden;text-overflow:ellipsis}",
+".ho-q{flex:1 1 auto;min-width:60px;height:38px;border-radius:19px;border:1.5px solid var(--line,#e5e7eb);padding:0 14px;font-size:14px;box-sizing:border-box;background:#fff}",
+".ho-team{background:#fff;border:1px solid var(--line,#e5e7eb);border-radius:12px;padding:6px 10px;margin-bottom:10px}",
+".ho-trow{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:4px 0}",
+".ho-tl{font-size:12px;font-weight:800;color:var(--sub,#64748b);width:56px;flex:0 0 auto}",
+".ho-pc{display:inline-flex;align-items:center;height:36px;max-width:180px;padding:0 12px;border-radius:18px;border:1.5px solid var(--line,#e5e7eb);background:#f8fafc;font-size:14px;font-weight:700;color:var(--ink,#0f172a);white-space:nowrap;overflow:hidden}",
+".ho-pc .nm{min-width:0;overflow:hidden;text-overflow:ellipsis}",
+"#ho-inbox .btn:disabled,#ho-inbox .ho-pc:disabled,#ho-inbox .ho-fbtn:disabled{opacity:.45;cursor:default}",
+".ho-pc.on{background:#0f766e;border-color:#0f766e;color:#fff}",
+".ho-pc.me{border-style:dashed}",
+".ho-pc.ro{color:var(--sub,#64748b);background:#fff}",
+".ho-pc .n{display:inline-block;flex:0 0 auto;min-width:18px;height:18px;margin-left:5px;padding:0 5px;border-radius:9px;background:#dc2626;color:#fff;font-size:11px;font-weight:800;line-height:18px;text-align:center;box-sizing:border-box}",
+".ho-card.urg{border-left:6px solid #dc2626}",
+".ho-cmain{cursor:pointer}",
+".ho-tags{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:4px}",
+".ho-tags:empty{display:none}",
+".ho-tag{font-size:12px;font-weight:800;padding:2px 8px;border-radius:8px;background:#f1f5f9;color:#334155}",
+".ho-tag.urg{background:#dc2626;color:#fff}",
+".ho-tag.need{background:#fef3c7;color:#92400e}",
+".ho-tag.done{background:#dcfce7;color:#166534}",
+".ho-from{font-size:14px;font-weight:800;color:var(--ink,#0f172a);margin-bottom:4px;word-break:break-word}",
+".ho-from span{font-weight:600;color:var(--sub,#64748b)}",
+".ho-body.clip{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}",
+".ho-det{font-size:13px;color:var(--ink,#0f172a);margin-top:8px;padding-top:8px;border-top:1px dashed var(--line,#e5e7eb)}",
+".ho-det div{margin-top:3px}",
+".ho-fab{position:absolute;right:18px;bottom:18px;z-index:3;height:56px;padding:0 22px;border:none;border-radius:28px;background:#2563eb;color:#fff;font-size:17px;font-weight:800;box-shadow:0 6px 16px rgba(37,99,235,.4)}",
+".ho-ctitle{font-size:16px;font-weight:800;margin-bottom:8px}",
+".ho-seg{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}",
+".ho-sub{font-size:12px;font-weight:800;color:var(--sub,#64748b);margin:6px 0 4px}",
+".ho-tg{height:38px;padding:0 14px;border-radius:10px;border:1.5px solid var(--line,#e5e7eb);background:#fff;font-size:14px;font-weight:800;color:var(--ink,#0f172a)}",
+".ho-tg.on.urg{background:#dc2626;border-color:#dc2626;color:#fff}",
+".ho-tg.on.need{background:#f59e0b;border-color:#f59e0b;color:#fff}",
+".ho-opt{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}",
+".ho-optx{font-size:12px;color:var(--sub,#64748b);flex:1 1 200px}",
+".ho-note{font-size:13px;font-weight:700;color:#0f766e;margin-top:8px}",
+".ho-note:empty{display:none}"
 ].join("\n");
 
 // ── 순수 함수(시험에서 바로 부름) ──
@@ -74,18 +127,21 @@ function cut(s,n){if(!isStr(s))return "";if(s.length<=n)return s;let t=s.slice(0
 function normCode(s){return isStr(s)?s.replace(/[\s-]/g,"").toUpperCase():"";}
 function validUrl(u){return isStr(u)&&URL_RE.test(u);}
 function validCode(c){return isStr(c)&&CODE_RE.test(c);}
-function fnv(s){let h=0x811c9dc5;for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,0x01000193);}return (h>>>0).toString(16).padStart(8,"0");}
-function cfOf(url,code){return fnv(url+"\n"+code);}
-function parseCfg(raw){const def={enabled:false,url:"",code:"",place:""};const c=parseJson(raw);if(!isObj(c))return def;
-  const url=validUrl(c.url)?c.url:"";const code=validCode(c.code)?c.code:"";
-  return {enabled:c.enabled===true&&!!url&&!!code,url,code,place:cut(isStr(c.place)?c.place:"",LIM.place)};}
+// 연결 번호(cid) — 주소·코드를 바꿀 때마다 새로 만드는 무작위 20자(받아 둔 목록·초안·못 보낸 글을 묶음, 설계 표 24). 없으면 켤 때 만듦.
+// sid — 이 연결 번호로 서버가 처음 알려 준 사감 ID(연결 번호 하나 = 한 사람. 다른 ID가 오면 연결 번호를 새로 만듦 — 감사 지적)
+function parseCfg(raw){const def={enabled:false,url:"",code:"",place:"",cid:"",sid:""};const c=parseJson(raw);if(!isObj(c))return def;
+  const url=validUrl(c.url)?c.url:"";const code=validCode(c.code)?c.code:"";const cid=isStr(c.cid)&&ID20_RE.test(c.cid)?c.cid:"";
+  return {enabled:c.enabled===true&&!!url&&!!code,url,code,place:cut(isStr(c.place)?c.place:"",LIM.place),cid,sid:cid&&isStr(c.sid)&&SID_RE.test(c.sid)?c.sid:""};}
 function ready(cfg){return !!cfg&&!!cfg.url&&!!cfg.code;}
 function kstStamp(ms){return new Date(ms+KST).toISOString().slice(0,19)+"+09:00";}
 function kstDay(ms){return new Date(ms+KST).toISOString().slice(0,10);}
 function validDate(s){if(!isStr(s)||!DATE_RE.test(s))return false;const d=new Date(s+"T00:00:00Z");return !isNaN(d.getTime())&&d.toISOString().slice(0,10)===s;}
 function dayAdd(s,n){return new Date(Date.parse(s+"T00:00:00Z")+n*DAY_MS).toISOString().slice(0,10);}
 function stampMs(s){return isStr(s)&&STAMP_RE.test(s)?Date.parse(s):NaN;}
-function meOk(me){return isObj(me)&&isStr(me.id)&&SID_RE.test(me.id)&&isStr(me.name)&&me.name.length>=1&&me.name.length<=LIM.name;}
+function meOk(me){return isObj(me)&&isStr(me.id)&&SID_RE.test(me.id)&&isStr(me.name)&&me.name.length>=1&&me.name.length<=LIM.name&&(me.team===undefined||me.team===""||TEAMS.indexOf(me.team)>=0);}
+function cleanMe(me){return {id:me.id,name:me.name,team:isStr(me.team)?me.team:""};}
+// 사감 ID 번호순(서버 sidSort_와 같은 순서)
+function sidSort(a){return a.slice().sort((p,q)=>Number(p.slice(1))-Number(q.slice(1))||(p<q?-1:p>q?1:0));}
 function b64Len(n){return 4*Math.ceil(n/3);}
 
 // 글 쓰기 칸 검사 — 문제 없으면 ""
@@ -118,72 +174,133 @@ function cleanCats(a,max){if(!Array.isArray(a))return [];const out=[],seen=new S
   return out;}
 function fmtSize(n){return n<1024?n+"B":n<1048576?Math.max(1,Math.round(n/1024))+"KB":(n/1048576).toFixed(1).replace(/\.0$/,"")+"MB";}
 
-// 서버 응답 판정: ok·net·auth·reject(다시 보내도 안 됨)·retry(나중에 다시 — 서버가 바쁘면 서버 문구도)
+// 서버 응답 판정: ok·net·auth·proto(판이 다름 — 보낼 목록은 그대로, "앱을 새로 고쳐 주세요" 띠)·reject(다시 보내도 안 됨)·retry(나중에 다시 — 서버가 바쁘거나 점검 중이면 서버 문구도)
+// 판 확인은 다른 모든 판정보다 먼저(옛 서버의 거절 문구를 항목별 영구 거절로 받지 않음 — 설계 표 28·36)
 function judge(res,shapeOk){
   if(!res||res.kind!=="resp")return {k:"net"};
   const b=res.body;if(res.status!==200||!isObj(b))return {k:"retry",msg:"서버 응답이 이상합니다"};
+  if(b.proto!==PROTO)return {k:"proto",msg:PROTO_MSG};
   if(b.ok===true){let good=false;try{good=meOk(b.me)&&(!shapeOk||!!shapeOk(b));}catch(e){}
-    return good?{k:"ok",body:b,me:{id:b.me.id,name:b.me.name}}:{k:"retry",msg:"서버 응답이 이상합니다"};}
+    return good?{k:"ok",body:b,me:cleanMe(b.me)}:{k:"retry",msg:"서버 응답이 이상합니다"};}
   if(b.error==="auth")return {k:"auth"};
   const sm=cut(isStr(b.message)?b.message.trim():"",LIM.msg);
+  // 글 쓰기 요청의 쓴 사람(who)이 지금 코드 주인과 다름 — 항목은 그대로 두고 목록을 받아 주인을 가림(감사 지적)
+  if(b.error==="who")return {k:"who",msg:sm||"개인 코드의 주인이 바뀌었습니다"};
   if(b.error==="bad"||b.error==="forbidden")return {k:"reject",err:b.error,msg:sm||"서버가 받지 않았습니다"};
   if(b.error==="busy")return {k:"retry",msg:"서버가 바쁩니다",busy:true,smsg:sm};
+  if(b.error==="maint")return {k:"retry",msg:sm||"점검 중입니다",busy:true,maint:true,smsg:sm||"점검 중입니다"};
   return {k:"retry",msg:"서버 오류"};
 }
 
+// ── 받은 글(판 3 서버 모양) — 확인은 사감마다 한 건, 조치 완료는 글마다 한 건(done), 받는 사람(to)은 처음 받는 사람 + 더한 사람 ──
 function cleanAck(a){
-  if(!isObj(a)||!isStr(a.sid)||!SID_RE.test(a.sid)||(a.kind!=="ack"&&a.kind!=="done")||!isStr(a.at)||!STAMP_RE.test(a.at))return null;
-  if(!isStr(a.name)||a.name.length>LIM.name||!isStr(a.memo)||a.memo.length>LIM.memo)return null;
-  return {sid:a.sid,name:a.name,kind:a.kind,at:a.at,memo:a.kind==="done"?a.memo:""};
+  if(!isObj(a)||!isStr(a.sid)||!SID_RE.test(a.sid)||!isStr(a.at)||!STAMP_RE.test(a.at)||!isStr(a.name)||a.name.length>LIM.name)return null;
+  return {sid:a.sid,name:a.name,at:a.at};
 }
+function cleanDone(d){
+  if(!isObj(d)||!isStr(d.sid)||!SID_RE.test(d.sid)||!isStr(d.at)||!STAMP_RE.test(d.at)||!isStr(d.name)||d.name.length>LIM.name)return null;
+  if(!isStr(d.memo)||d.memo.length>LIM.memo)return null;
+  return {sid:d.sid,name:d.name,at:d.at,memo:d.memo};
+}
+function cleanTo(a){const out=[],seen=new Set();if(!Array.isArray(a))return out;
+  for(const t of a.slice(0,100)){if(!isObj(t)||!isStr(t.id)||!SID_RE.test(t.id)||seen.has(t.id)||!isStr(t.name)||t.name.length>LIM.name)continue;seen.add(t.id);out.push({id:t.id,name:t.name,on:t.on===true});}
+  return out;}
+function cleanAdds(a){const out=[];if(!Array.isArray(a))return out;
+  for(const x of a.slice(0,LIM.to)){if(!isObj(x)||!isStr(x.at)||!STAMP_RE.test(x.at)||!Array.isArray(x.ids))continue;const ids=x.ids.filter(y=>isStr(y)&&SID_RE.test(y)).slice(0,LIM.to);if(ids.length)out.push({at:x.at,ids});}
+  return out;}
 function cleanItem(x){
   if(!isObj(x)||!isStr(x.id)||!HID_RE.test(x.id)||!isStr(x.at)||!STAMP_RE.test(x.at)||!isStr(x.sid)||!SID_RE.test(x.sid)||!isStr(x.body)||x.body.length>LIM.body)return null;
   if(!validDate(x.date)||!isStr(x.time)||!TIME_RE.test(x.time)||!isStr(x.place)||x.place.length>LIM.place||!isStr(x.name)||x.name.length>LIM.name)return null;
+  const v=x.v===3?3:x.v===2?2:0;if(!v)return null;
+  const bad=v===3&&x.bad===true,v3=v===3&&!bad;
+  if(v3&&SCOPES.indexOf(x.scope)<0)return null;
   const acks=[],seen=new Set();
-  if(Array.isArray(x.acks))for(const a of x.acks.slice(0,500)){const c=cleanAck(a);if(!c)continue;const k=c.sid+"|"+c.kind;if(seen.has(k))continue;seen.add(k);acks.push(c);}
-  return {id:x.id,at:x.at,date:x.date,time:x.time,place:x.place,sid:x.sid,name:x.name,body:x.body,acks};
+  if(Array.isArray(x.acks))for(const a of x.acks.slice(0,500)){const c=cleanAck(a);if(!c||seen.has(c.sid))continue;seen.add(c.sid);acks.push(c);}
+  return {id:x.id,at:x.at,date:x.date,time:x.time,place:x.place,sid:x.sid,name:x.name,body:x.body,v,bad,scope:v3?x.scope:"",urgent:v3&&x.urgent===true,need:v3&&x.need===true,
+    to:v3?cleanTo(x.to):[],adds:v3?cleanAdds(x.adds):[],acks,done:cleanDone(x.done)};
 }
+// 서버 응답의 글 — 볼 수 있는 범위·미조치 판단에 쓰는 칸이 모두 맞는 모양일 때만(하나라도 빠지면 그 응답은 받지 않고 받아 둔 목록을 그대로 — 감사 지적)
+function itemOk(x){
+  if(!cleanItem(x)||typeof x.bad!=="boolean"||typeof x.urgent!=="boolean"||typeof x.need!=="boolean"||!isStr(x.scope))return false;
+  if(!Array.isArray(x.to)||!Array.isArray(x.adds)||!Array.isArray(x.acks))return false;
+  if(cleanTo(x.to).length!==x.to.length||cleanAdds(x.adds).length!==x.adds.length||!x.acks.every(a=>!!cleanAck(a)))return false;
+  return x.done===null||!!cleanDone(x.done);
+}
+function byAt(a,b){return a.at<b.at?1:a.at>b.at?-1:0;}
+// 미조치 — 판 3 정상·조치 필요·조치 완료 없음(보내는 중인 내 조치 완료는 완료로 세지 않음 — 설계 표 15)
+function isOpen(it){return it.v===3&&!it.bad&&it.need&&(!it.done||it.done.pending===true);}
+// 남길 글 — 미조치를 나이와 상관없이 먼저(최대 150), 그다음 최근 글로 채움(합계 400), 최신 먼저(서버 목록과 같은 기준 — 설계 표 18·20)
+function keepList(items){const s=items.slice().sort(byAt);const open=s.filter(isOpen).slice(0,LIM.openMax);
+  const keep=new Set(open.concat(s.filter(it=>!isOpen(it))).slice(0,LIM.cache).map(it=>it.id));return s.filter(it=>keep.has(it.id));}
 function cleanList(items){
   if(!Array.isArray(items))return [];
   const out=[],seen=new Set();
   for(const x of items.slice(0,1000)){const c=cleanItem(x);if(!c||seen.has(c.id))continue;seen.add(c.id);out.push(c);}
-  out.sort((a,b)=>a.at<b.at?1:a.at>b.at?-1:0);
-  return out.slice(0,LIM.cache);
+  return keepList(out);
 }
+function cleanTeam(a){const out=[],seen=new Set();if(!Array.isArray(a))return out;
+  for(const t of a.slice(0,LIM.team)){if(!isObj(t)||!isStr(t.id)||!SID_RE.test(t.id)||seen.has(t.id)||!isStr(t.name)||!t.name||t.name.length>LIM.name)continue;
+    seen.add(t.id);out.push({id:t.id,name:t.name,team:TEAMS.indexOf(t.team)>=0?t.team:""});}
+  const ids=sidSort(out.map(t=>t.id));return ids.map(id=>out.find(t=>t.id===id));}
+// 자주 쓰는 문장 — 분류 10자·문장 100자·분류 8개·문장 40개(서버와 같은 한도, 화면에는 글자로만 — 규칙 s)
+function cleanPhrases(a){const out=[],cats=new Set(),seen=new Set();if(!Array.isArray(a))return out;
+  for(const p of a.slice(0,200)){if(out.length>=LIM.phCount)break;
+    if(!isObj(p)||!isStr(p.cat)||!isStr(p.text))continue;const c=p.cat.trim(),t=p.text.trim();
+    if(!c||!t||c.length>LIM.phCat||t.length>LIM.ph||seen.has(c+"\u0001"+t))continue;
+    if(!cats.has(c)){if(cats.size>=LIM.phCats)continue;cats.add(c);}
+    seen.add(c+"\u0001"+t);out.push({cat:c,text:t});}
+  return out;}
+// 받는 사람 ID(처음 받는 사람 + 더한 사람)
+function rcpts(it){return it.v===3&&!it.bad?it.to.map(t=>t.id):[];}
+// 글 쓰기의 받는 사람 — 서버 groupOf_와 같은 계산(전체 = 지금 명단 전원, 사감·교사 = 그 소속, 작성자 뺌 / 직접 = 고른 사람 중 지금 명단에 있는 사람)
+function toOf(team,meId,scope,pick){
+  if(scope==="직접"){const on=new Set(team.map(t=>t.id));return sidSort((Array.isArray(pick)?pick:[]).filter((id,i,a)=>id!==meId&&on.has(id)&&a.indexOf(id)===i));}
+  if(SCOPES.indexOf(scope)<0)return null;
+  return sidSort(team.filter(t=>t.id!==meId&&(scope==="전체"||t.team===scope)).map(t=>t.id));
+}
+// 한글 받침에 맞춘 "와/과"
+function wa(s){const c=s.charCodeAt(s.length-1);return c>=0xac00&&c<=0xd7a3&&(c-0xac00)%28?"과":"와";}
 
 // 보낼 항목이 지금 연결 것인지 — 서버 주소 지문과 사감 ID가 둘 다 같을 때만 "mine", 다르면 "other"(못 보낸 글로), 아직 모르면 "wait"
-function bindOf(x,cf,sv,me){
+function bindOf(x,cid,sv,me){
   if(!sv||!me)return "wait";
   return x.sv===sv&&x.me===me.id?"mine":"other";
 }
 
 // 받아 둔 목록 + 아직 못 보낸 내 항목을 합친 화면용 목록(보내는 중 글에는 보낼 목록 순번 seq)
-function mergeView(cache,box,cf,me,now,sv){
+// 최근 14일 + 미조치(나이 상관없이 — 설계 표 19)
+function mergeView(cache,box,cid,me,now,sv){
   const from=kstStamp(now-LIM.listDays*DAY_MS);
-  let items=(cache&&Array.isArray(cache.items)?cache.items:[]).filter(it=>it.at>=from).map(it=>Object.assign({},it,{acks:it.acks.map(a=>Object.assign({},a))}));
+  const team=cache&&Array.isArray(cache.team)?cache.team:[];
+  const nameOf=id=>{const t=team.find(y=>y.id===id);return t?t.name:"";};
+  let items=(cache&&Array.isArray(cache.items)?cache.items:[]).filter(it=>it.at>=from||isOpen(it))
+    .map(it=>Object.assign({},it,{acks:it.acks.map(a=>Object.assign({},a)),done:it.done?Object.assign({},it.done):null}));
   (Array.isArray(box)?box:[]).forEach((x,i)=>{
-    if(bindOf(x,cf,sv,me)!=="mine")return;
+    if(bindOf(x,cid,sv,me)!=="mine")return;
     const d=x.data;
     if(x.op==="withdraw"){items=items.filter(it=>it.id!==x.id);return;}
     if(x.op==="post"){if(items.some(it=>it.id===x.id))return;
-      items.push({id:x.id,at:kstStamp(x.at),date:d.date,time:d.time,place:d.place.trim(),sid:me?me.id:"",name:me?me.name:"나",body:d.body,acks:[],pending:true,seq:i});return;}
-    if(x.op==="ack"){const it=items.find(i2=>i2.id===x.id);const sid=me?me.id:"";
-      if(it&&!it.acks.some(a=>a.sid===sid&&a.kind===d.kind))it.acks.push({sid,name:me?me.name:"나",kind:d.kind,at:kstStamp(x.at),memo:d.kind==="done"?(d.memo||""):"",pending:true});}
+      items.push({id:x.id,at:kstStamp(x.at),date:d.date,time:d.time,place:d.place.trim(),sid:me?me.id:"",name:me?me.name:"나",body:d.body,v:3,bad:false,scope:d.scope,urgent:d.urgent,need:d.need,
+        to:d.to.map(id=>({id,name:nameOf(id),on:true})),adds:[],acks:[],done:null,pending:true,seq:i});return;}
+    if(x.op==="ack"){const it=items.find(i2=>i2.id===x.id);const sid=me?me.id:"",name=me?me.name:"나";if(!it)return;
+      if(d.kind==="ack"){if(!it.acks.some(a=>a.sid===sid))it.acks.push({sid,name,at:kstStamp(x.at),pending:true});}
+      else if(!it.done)it.done={sid,name,at:kstStamp(x.at),memo:d.memo||"",pending:true};}
   });
-  items.sort((a,b)=>a.at<b.at?1:a.at>b.at?-1:0);
+  items.sort(byAt);
   return items;
 }
+// 나에게 온 확인 안 한 글 — 칩·"나에게"·툴바·켤 때 알림이 모두 이 함수 하나(규칙 r).
+// 판 3: 내가 받는 사람이고 내 확인이 없음(조치 완료·날짜와 상관없음). 옛 글: 작성자 말고 모두, 7일 안, 내 확인이 없음(설계 표 33)
 function isUnread(it,me,now){
   if(!me||it.pending||it.sid===me.id)return false;
-  if(!(stampMs(it.at)>=now-LIM.unreadDays*DAY_MS))return false;
-  if(it.acks.some(a=>a.kind==="done"))return false;
   if(it.acks.some(a=>a.sid===me.id))return false;
-  return true;
+  if(it.v===3)return rcpts(it).indexOf(me.id)>=0;
+  return stampMs(it.at)>=now-LIM.unreadDays*DAY_MS;
 }
 
-// 보낼 목록 한 항목의 모양 검사 — 서버 주소 지문·사감 ID 필수(옛 v1 항목은 다른 열쇠), 글은 20자 번호, [다시 쓰기] 글은 원문 표시(from)
+// 보낼 목록 한 항목의 모양 검사 — 연결 번호·서버 주소 지문·사감 ID 필수, 글은 20자 번호·범위·받는 사람·긴급·조치 필요, [다시 쓰기] 글은 원문 표시(from)
 function validOx(x){
-  if(!isObj(x)||!isStr(x.id)||!HID_RE.test(x.id)||!isStr(x.cf)||!CF_RE.test(x.cf)||!isObj(x.data)||x.data.id!==x.id)return false;
+  if(!isObj(x)||!isStr(x.id)||!HID_RE.test(x.id)||!isStr(x.cf)||!ID20_RE.test(x.cf)||!isObj(x.data)||x.data.id!==x.id)return false;
   if(!Number.isInteger(x.tries)||x.tries<0||!okMs(x.at))return false;
   if(!isStr(x.me)||!SID_RE.test(x.me)||!isStr(x.sv)||!SV_RE.test(x.sv))return false;
   if(x.from!==undefined&&!(isObj(x.from)&&isStr(x.from.id)&&HID_RE.test(x.from.id)&&okMs(x.from.at)))return false;
@@ -191,15 +308,28 @@ function validOx(x){
   if(x.msg!==undefined&&!isStr(x.msg))return false;
   if(x.att!==undefined&&x.att!==true)return false;
   const d=x.data;
-  if(x.op==="post")return x.oid==="p:"+x.id&&ID20_RE.test(x.id)&&isStr(d.body)&&isStr(d.date)&&isStr(d.time)&&isStr(d.place);
+  if(x.op==="post"){if(x.oid!=="p:"+x.id||!ID20_RE.test(x.id)||!isStr(d.body)||!isStr(d.date)||!isStr(d.time)||!isStr(d.place))return false;
+    if(SCOPES.indexOf(d.scope)<0||typeof d.urgent!=="boolean"||typeof d.need!=="boolean"||!Array.isArray(d.to)||!d.to.length||d.to.length>50)return false;
+    return d.to.every(y=>isStr(y)&&SID_RE.test(y))&&sidSort(d.to).join(",")===d.to.join(",")&&new Set(d.to).size===d.to.length;}
   if(x.op==="ack")return (d.kind==="ack"||d.kind==="done")&&x.oid===`a:${x.id}:${d.kind}`&&(d.memo===undefined||isStr(d.memo));
   if(x.op==="withdraw")return x.oid==="w:"+x.id;
   return false;
 }
-// 못 보낸 글 한 항목 — 글은 원문 전체·근무지, 확인·삭제는 앞 40자
+// 옛 판(v2) 보낼 목록 항목 — 옮기기 전 모양 검사(글에 범위·받는 사람이 없음)
+function validOx2(x){
+  if(!isObj(x)||!isStr(x.id)||!HID_RE.test(x.id)||!isObj(x.data)||x.data.id!==x.id||!isStr(x.me)||!SID_RE.test(x.me)||!isStr(x.sv)||!SV_RE.test(x.sv))return false;
+  if(!Number.isInteger(x.tries)||x.tries<0||!okMs(x.at)||(x.firstFail!==undefined&&!okMs(x.firstFail)))return false;
+  const d=x.data;
+  if(x.op==="post")return x.oid==="p:"+x.id&&ID20_RE.test(x.id)&&isStr(d.body)&&isStr(d.place);
+  if(x.op==="ack")return (d.kind==="ack"||d.kind==="done")&&x.oid===`a:${x.id}:${d.kind}`&&(d.memo===undefined||isStr(d.memo));
+  if(x.op==="withdraw")return x.oid==="w:"+x.id;
+  return false;
+}
+// 못 보낸 글 한 항목 — 글은 원문 전체·근무지, 확인·삭제는 종류만(남의 글 본문은 남기지 않음 — 설계 표 26), 연결 번호(cid)로 묶음
 function validFail(e){
   if(!isObj(e)||!isStr(e.id)||!HID_RE.test(e.id)||!isStr(e.msg)||!okMs(e.at))return false;
-  if(e.op==="post")return isStr(e.body)&&e.body.length<=LIM.body&&isStr(e.place)&&e.place.length<=LIM.place;
+  if(e.cid!==undefined&&!(isStr(e.cid)&&ID20_RE.test(e.cid)))return false;
+  if(e.op==="post")return isStr(e.body)&&e.body.length<=LIM.body&&isStr(e.place)&&e.place.length<=LIM.place&&(e.chk===undefined||okMs(e.chk));
   if(e.op==="ack")return (e.kind==="ack"||e.kind==="done")&&isStr(e.snip);
   if(e.op==="withdraw")return isStr(e.snip);
   return false;
@@ -218,6 +348,8 @@ function browserEnv(win){
     notify:m=>{if(typeof win.toast==="function")win.toast(m);else win.alert(m);},
     locks:win.navigator&&win.navigator.locks&&typeof win.navigator.locks.request==="function"?win.navigator.locks:null,
     listen:f=>{win.addEventListener("storage",f);return ()=>{win.removeEventListener("storage",f);};},
+    // 탭 사이 방송(인증이 막힌 연결 알림 — 저장 공간을 쓰지 않음)
+    bc:typeof win.BroadcastChannel==="function"?name=>new win.BroadcastChannel(name):null,
     showOv:id=>{if(typeof win.showOv==="function")win.showOv(id);else{const e=win.document.getElementById(id);if(e)e.classList.add("show");}},
     closeOv:id=>{if(typeof win.closeOv==="function")win.closeOv(id);else{const e=win.document.getElementById(id);if(e)e.classList.remove("show");}},
     // 영숫자 난수 20자(글·올리기 번호)
@@ -236,28 +368,42 @@ function browserEnv(win){
 }
 
 function create(env){
-  const S={cfg:null,on:false,gen:0,agen:0,runCf:"",runKey:"",box:[],cl:null,sv:"",started:false,timer:null,timers:new Set(),visH:null,tseq:0,stOff:null,inflight:new Set(),syncing:null,syncGen:-1,again:false,
-    lastOk:0,lastErr:"",lastFetchAt:0,cache:null,me:null,authBlocked:"",popupShown:false,popTries:0,onlyUnread:false,alerted:false,
-    tab:"post",draft:null,draftWarn:"",posting:false,cmsg:"",F:freshF(),fgen:0};
+  const S={cfg:null,on:false,gen:0,agen:0,cid:"",runKey:"",box:[],cl:null,sv:"",started:false,timer:null,timers:new Set(),visH:null,tseq:0,stOff:null,inflight:new Set(),syncing:null,syncGen:-1,again:false,
+    lastOk:0,lastErr:"",lastFetchAt:0,cache:null,me:null,authBlocked:"",protoBad:false,popKey:"",popTries:0,alerted:false,
+    tab:"post",filter:"all",pick:"",q:"",exp:new Set(),add:null,phCat:"",caret:false,draft:null,draftWarn:"",posting:false,tmpCid:null,cmsg:"",F:freshF(),fgen:0,held:null,bc:null};
   function freshF(){return {cats:[],old:[],oldMore:false,cat:"",items:[],next:"",loaded:false,load:0,msg:"",busy:"",att:null};}
 
   // ── 저장소: 읽기 실패(undefined)와 없음(null)을 구분, 쓰기는 다시 읽어 확인 ──
   function rd(k){try{const v=env.store.get(k);return v==null?null:v;}catch(e){return undefined;}}
   function wr(k,v){try{env.store.set(k,v);return env.store.get(k)===v;}catch(e){return false;}}
   function rm(k){try{env.store.remove(k);return env.store.get(k)==null;}catch(e){return false;}}
-  function readCfg(){return parseCfg(rd(K.cfg));}
-  function loadCfg(){S.cfg=readCfg();return S.cfg;}
+  function readCfg(){return fillCid(parseCfg(rd(K.cfg)));}
+  // 연결 번호가 없는 설정(옛 판)은 처음 읽을 때 만들어 저장(옛 받아 둔 목록을 비워서라도) — 저장하지 못하면 이 창에서만 쓰는 번호를 그 주소·코드에
+  // 묶어 계속 씀(읽을 때마다 새 번호면 설정이 바뀐 것으로 보고 다시 켜기를 끝없이 되풀이함), 받아 둔 목록은 다음에 다시 받음
+  function fillCid(c){if(ready(c)&&!c.cid&&S.tmpCid&&S.tmpCid.k===c.url+"\n"+c.code)c.cid=S.tmpCid.cid;return c;}
+  function loadCfg(){const c=readCfg();if(ready(c)&&!c.cid){const id=newId();if(id){c.cid=id;S.tmpCid=wrKeep(K.cfg,JSON.stringify(c))?null:{k:c.url+"\n"+c.code,cid:id};}}S.cfg=c;return c;}
   function say(m){try{env.notify(m);}catch(e){}}
   function ask(m){try{return !!env.confirm(m);}catch(e){return false;}}
   function alertMsg(m){try{env.alert(m);}catch(e){}}
   function alertOnce(m){if(S.alerted)return;S.alerted=true;alertMsg(m);}
   function newId(){let id="";try{id=env.randomId();}catch(e){id="";}return isStr(id)&&ID20_RE.test(id)?id:"";}
 
-  function loadCache(){const c=parseJson(rd(K.cache));if(!isObj(c)||c.cf!==S.runCf||c.u!==S.cfg.url||!meOk(c.me))return null;
-    return {cf:c.cf,u:c.u,me:{id:c.me.id,name:c.me.name},items:cleanList(c.items),at:okMs(c.at)?c.at:0};}
-  function saveCache(){if(!S.cache)return;S.cache.me=S.me;if(!wr(K.cache,JSON.stringify(S.cache)))rm(K.cache);}
-  // 저장 공간이 모자랄 때 가장 덜 중요한 받아 둔 목록부터 비움(일지·보낼 목록 저장을 위해 — 꺼져 있어도 지우기만 함)
-  function freeSpace(){S.cache=null;return rm(K.cache);}
+  // 받아 둔 목록 — 지금 연결 번호·주소의 것만, 인증이 막힌 연결이면 열지 않고 지움(설계 표 22·24)
+  function loadCache(){const c=parseJson(rd(K.cache));if(!isObj(c)||c.cid!==S.cid||c.u!==S.cfg.url||!meOk(c.me))return null;
+    if(rd(K.block)===S.cid){rm(K.cache);return null;}
+    return {cid:c.cid,u:c.u,me:cleanMe(c.me),items:cleanList(c.items),team:cleanTeam(c.team),phrases:cleanPhrases(c.phrases),openMore:c.openMore===true,at:okMs(c.at)?c.at:0};}
+  // 저장했거나(지금 것) 지웠으면 true — 둘 다 못 하면 옛 목록이 남았을 수 있음
+  function saveCache(){if(!S.cache)return false;S.cache.me=S.me;return wr(K.cache,JSON.stringify(S.cache))||rm(K.cache);}
+  // 인증 실패 — 받아 둔 목록을 먼저 지워 자리를 만든 뒤 막힌 연결 번호를 적음(다시 켜도 열지 않음·다른 탭도 멈춤 — 설계 표 21·22.
+  // 목록이 저장 공간을 채우고 있으면 표시를 먼저 쓰다 실패해 다른 탭이 알림을 못 받음)
+  // 막힌 연결 번호는 저장소 표시와 탭 사이 방송(저장 공간을 쓰지 않음) 두 길로 알림 — 둘 다 못 하면 다른 창을 닫아 달라고 알림(감사 지적)
+  function wipeCache(cid){S.cache=null;const gone=rm(K.cache);rm(K.cache1);
+    if(cid){const a=wrKeep(K.block,cid),b=tell({t:"block",cid});if(!a&&!b)say("다른 창에 알리지 못했습니다 — 관리일지 창이 여럿이면 모두 닫았다가 다시 열어 주세요");}
+    return gone;}
+  function tell(m){try{if(S.bc){S.bc.postMessage(m);return true;}if(env.bc){const c=env.bc("handover");c.postMessage(m);c.close();return true;}}catch(e){}return false;}
+  // 저장 공간이 모자랄 때 가장 덜 중요한 받아 둔 목록부터 비움(일지·보낼 목록 저장을 위해 — 꺼져 있어도 지우기만 함).
+  // 저장소에서만 지우고 화면의 목록·팀 명단은 남김(글 쓰기의 받는 사람 계산이 명단을 씀 — 끊긴 채로도 이어 쓸 수 있게)
+  function freeSpace(){rm(K.cache1);return rm(K.cache);}
   function wrKeep(k,v){return wr(k,v)||(freeSpace()&&wr(k,v));}
 
   // ── 보낼 목록(outbox)·못 보낸 글: 읽고 고치는 일은 모두 탭 사이 잠금(handover-outbox) 안에서 ──
@@ -285,33 +431,103 @@ function create(env){
     let prev=prevRaw===null?[]:parseJson(prevRaw);if(!Array.isArray(prev))prev=[{at:0,raw:prevRaw}];
     const now=env.now();return wrKeep(K.bad,JSON.stringify(prev.concat(strs.map(r=>({at:now,raw:r})))));}
   // 옛 판(v1) 보낼 항목 → 못 보낸 글 한 건(원문 전체, 자동으로 보내지 않음 — 결정 11), 모양을 모르면 null
-  function oldEntry(x,at){if(!isObj(x)||!isStr(x.id)||!HID_RE.test(x.id)||!isObj(x.data))return null;
-    const base={id:x.id,at,oid:"v1:"+(isStr(x.oid)?x.oid:x.op+":"+x.id),sv:"",sid:isStr(x.me)?x.me:""};
+  function oldEntry(x,at,cid){if(!isObj(x)||!isStr(x.id)||!HID_RE.test(x.id)||!isObj(x.data))return null;
+    const base={id:x.id,at,oid:"v1:"+(isStr(x.oid)?x.oid:x.op+":"+x.id),sv:"",sid:isStr(x.me)?x.me:"",cid};
     if(x.op==="post"&&isStr(x.data.body))return Object.assign({op:"post",body:cut(x.data.body,LIM.body),place:cut(isStr(x.data.place)?x.data.place:"",LIM.place),
-      msg:"예전 판에서 보내지 못한 글입니다 — 다시 쓰거나 버려 주세요"},base);
-    let src="";if(S.cache){const it=S.cache.items.find(i=>i.id===x.id);if(it)src=it.body;}
-    const t={snip:cut(src.replace(/\s+/g," ").trim(),40),msg:"예전 판에서 보내지 못한 것입니다 — 목록에서 다시 누르거나 버려 주세요"};
+      msg:"예전 판에서 보내지 못한 글입니다 — 받는 사람을 골라 다시 쓰거나 버려 주세요"},base);
+    const t={snip:"",msg:"예전 판에서 보내지 못한 것입니다 — 목록에서 다시 누르거나 버려 주세요"};
     if(x.op==="ack"&&(x.data.kind==="ack"||x.data.kind==="done"))return Object.assign({op:"ack",kind:x.data.kind},t,base);
     if(x.op==="withdraw")return Object.assign({op:"withdraw",kind:""},t,base);
     return null;}
   // 옛 열쇠 옮기기(보낼 목록 잠금 안) — 못 보낸 글에 적고 나서 옛 열쇠를 지움, 지우지 못해 다시 옮겨도 같은 항목(oid)은 한 번만
-  function migrateV1(){const raw=rd(K.outbox1);if(raw===undefined||raw===null)return;
+  function migrateV1(cid){const raw=rd(K.outbox1);if(raw===undefined||raw===null)return;
     const f=readFailed2();if(!f)return;
     const a=parseJson(raw),have=new Set(f.filter(isObj).map(e=>e.oid)),now=env.now(),add=[],bad=Array.isArray(a)?[]:[raw];
-    (Array.isArray(a)?a:[]).forEach((x,i)=>{const e=oldEntry(x,now+i);if(!e){bad.push(rawOf(x));return;}if(!have.has(e.oid)){have.add(e.oid);add.push(e);}});
+    (Array.isArray(a)?a:[]).forEach((x,i)=>{const e=oldEntry(x,now+i,cid);if(!e){bad.push(rawOf(x));return;}if(!have.has(e.oid)){have.add(e.oid);add.push(e);}});
     if(add.length&&!wrKeep(K.failed2,JSON.stringify(f.concat(add))))return;
     if(bad.length&&!keepBad(bad))return;
     rm(K.outbox1);
     if(add.length)say(`예전 판에서 보내지 못한 것 ${add.length}건을 '못 보낸 글'로 옮겼습니다 — 업무 공유에서 확인하세요`);}
+  // 옮긴 것이 같은 항목인지 — 번호만이 아니라 쓴 사람(서버 주소 지문·사감 ID)·작업·내용까지(감사 지적)
+  function sameF(z,e){return isObj(z)&&z.oid===e.oid&&z.op===e.op&&z.sv===e.sv&&z.sid===e.sid&&(e.op==="post"?z.body===e.body&&z.place===e.place:z.kind===e.kind);}
+  function sameB(y,x){return isObj(y)&&y.oid===x.oid&&y.op===x.op&&y.sv===x.sv&&y.me===x.me&&
+    (x.op!=="ack"||(isObj(y.data)&&y.data.kind===x.data.kind&&(isStr(y.data.memo)?y.data.memo:"")===(isStr(x.data.memo)?x.data.memo:"")));}
+  // 판 3으로 옮기기(보낼 목록 잠금 안 — 설계 E·표 30·31): 옛 v2 보낼 목록의 글은 받는 사람이 없어 보내지 않고 못 보낸 글로(원래 번호 그대로 —
+  // 서버에 닿았을 수 있는 글은 첫 판 3 목록에서 확인), 확인·조치 완료·삭제는 v3로 옮겨 그대로 보냄. 옛 항목은 쓴 사람(서버 주소 지문·사감 ID)을 알므로
+  // 못 보낸 글의 연결 번호는 어느 연결과도 같지 않은 새 번호 — 그 사람으로 확인될 때만 보임(전환 때의 연결로 묶지 않음 — 감사 지적).
+  // 목적지에 같은 번호가 이미 있으면 쓴 사람·내용까지 같을 때만 옮긴 것으로 봄(같은 글에 다른 사람이 누른 확인이면 이 항목은 못 보낸 글로).
+  // 목적지에 쓰고 다시 읽어 쓴 사람·내용까지 확인한 뒤에만 원본에서 지우고, 못 보낸 글·보낼 목록이 가득 차면 그 항목은 원본에 남겨
+  // 자리가 나면 다시 옮김(동기화마다·못 보낸 글을 버릴 때 — 결정 14)
+  function migrateV2(cid){const raw=rd(K.outbox2);if(raw===undefined||raw===null)return;
+    const a=parseJson(raw);
+    if(!Array.isArray(a)){if(keepBad([raw]))rm(K.outbox2);return;}
+    const f=readFailed2();if(!f)return;const box=readOutbox();if(!box)return;
+    const haveF=new Map(f.filter(isObj).map(e=>[e.oid,e])),haveB=new Map(box.map(x=>[x.oid,x])),now=env.now(),toF=[],toB=[],bad=[],left=[];
+    const fresh=()=>newId()||"Z".repeat(20);
+    let total=f.length,posts=failedPosts(f),n=box.filter(y=>y.op!=="withdraw").length,all=box.length;
+    a.forEach((x,i)=>{
+      if(!validOx2(x)){bad.push(rawOf(x));return;}
+      if(x.op==="post"){const oid="v2:"+x.oid,e0=haveF.get(oid);
+        const e={op:"post",id:x.id,body:cut(x.data.body,LIM.body),place:cut(x.data.place,LIM.place),msg:"받는 사람을 골라 다시 써 주세요",at:now+i,oid,sv:x.sv,sid:x.me,cid:fresh()};
+        if(e0){if(!sameF(e0,e))left.push(x);return;}
+        if(total>=LIM.failed||posts>=LIM.failedPosts){left.push(x);return;}
+        if(x.att||x.tries>0||x.firstFail!==undefined)e.chk=x.at;
+        toF.push(e);haveF.set(oid,e);total++;posts++;return;}
+      const y0=haveB.get(x.oid);
+      if(y0){if(sameB(y0,x))return;
+        const oid="v2:"+x.oid,e0=haveF.get(oid);
+        const e={op:x.op,id:x.id,kind:x.op==="ack"?x.data.kind:"",snip:"",msg:"보내지 못했습니다 — 목록에서 다시 누르거나 버려 주세요",at:now+i,oid,sv:x.sv,sid:x.me,cid:fresh()};
+        if(e0){if(!sameF(e0,e))left.push(x);return;}
+        if(total>=LIM.failed){left.push(x);return;}
+        toF.push(e);haveF.set(oid,e);total++;return;}
+      if(x.op==="withdraw"?all>=LIM.outboxWd:n>=LIM.outbox){left.push(x);return;}
+      const y={oid:x.oid,op:x.op,id:x.id,cf:cid,sv:x.sv,me:x.me,data:x.op==="ack"?{id:x.id,kind:x.data.kind,memo:isStr(x.data.memo)?x.data.memo:""}:{id:x.id},at:x.at,tries:x.tries};
+      if(x.firstFail!==undefined)y.firstFail=x.firstFail;
+      toB.push(y);haveB.set(x.oid,y);all++;if(x.op!=="withdraw")n++;});
+    if(toF.length&&!wrKeep(K.failed2,JSON.stringify(f.concat(toF))))return;
+    if(toB.length&&!writeBox(box.concat(toB)))return;
+    const f2=readFailed2()||[],b2=peekOutbox();
+    if(!toF.every(e=>f2.some(z=>sameF(z,e)))||!toB.every(y=>b2.some(z=>sameB(z,y))))return;
+    S.box=b2;
+    if(bad.length&&!keepBad(bad))return;
+    if(left.length){if(left.length<a.length&&!wrKeep(K.outbox2,JSON.stringify(left)))return;}else if(!rm(K.outbox2))return;
+    const moved=toF.filter(e=>e.op==="post").length;
+    if(moved)say(`예전 판에서 보내지 못한 글 ${moved}건을 '못 보낸 글'로 옮겼습니다 — 받는 사람을 골라 다시 써 주세요`);}
+  // 옛 판에서 아직 옮기지 못한 글 수(못 보낸 글이 가득 참 — 하나를 버리면 옮김, 결정 14)
+  function leftV2(){const a=parseJson(rd(K.outbox2));return Array.isArray(a)?a.filter(x=>validOx2(x)&&x.op==="post").length:0;}
+  // 옛 초안(v1)은 본문·근무지·번호만 v2로(받는 사람은 비움) — 글 쓰기 잠금 안에서(옛 판 탭이 쓰는 중이면 하지 않음). 옛 초안은 옮긴 뒤 다시 읽어
+  // 그사이 바뀌지 않았을 때만 지우고, 이미 v2 초안이 있으면 같은 번호·같은 내용일 때만 옛것을 지움(감사 지적)
+  function migrateDraft(cid){const r1=rd(K.draft1);if(r1===undefined||r1===null)return;
+    const d1=parseJson(r1);if(!isObj(d1)||!isStr(d1.id)||!ID20_RE.test(d1.id)||!isStr(d1.body))return;
+    const body=cut(d1.body,LIM.body),place=cut(isStr(d1.place)?d1.place:"",LIM.place);
+    const cur=rd(K.draft);if(cur===undefined)return;
+    if(cur!==null){const d2=parseJson(cur);if(isObj(d2)&&d2.id===d1.id&&d2.body===body&&d2.place===place&&rd(K.draft1)===r1)rm(K.draft1);return;}
+    const from=isObj(d1.from)&&isStr(d1.from.id)&&HID_RE.test(d1.from.id)&&okMs(d1.from.at)?{id:d1.from.id,at:d1.from.at}:null;
+    const d2={id:d1.id,body,place,scope:"",pick:[],urgent:false,need:false,from,cid};
+    if(wrKeep(K.draft,JSON.stringify(d2))&&rd(K.draft1)===r1)rm(K.draft1);}
+  // 판 바꿈 전에 남은 못 보낸 글은 지금 연결 것으로 보고(결정 12) — 쓴 사람(서버 주소 지문·사감 ID)이 적힌 것은 어느 연결과도 같지 않은 새 번호
+  // (그 사람으로 확인될 때만 보임 — 전환 때의 연결로 묶지 않음, 감사 지적). 확인·삭제 기록에 남은 남의 글 앞 40자는 지움(설계 표 26 — 지우지 못해도 화면에는 그리지 않음)
+  function stampOld(cid){const f=readFailed2(),who=e=>isStr(e.sv)&&SV_RE.test(e.sv)&&isStr(e.sid)&&SID_RE.test(e.sid);
+    if(f&&f.some(e=>isObj(e)&&(e.cid===undefined||(e.op!=="post"&&isStr(e.snip)&&e.snip)))){
+      wrKeep(K.failed2,JSON.stringify(f.map(e=>!isObj(e)?e:Object.assign({},e,e.cid===undefined?{cid:who(e)?newId()||"Z".repeat(20):cid}:{},e.op!=="post"&&isStr(e.snip)&&e.snip?{snip:""}:{}))));}
+    const a=parseJson(rd(K.failed));
+    if(Array.isArray(a)&&a.some(x=>isObj(x)&&x.op!=="post"&&isStr(x.snip)&&x.snip))wrKeep(K.failed,JSON.stringify(a.map(x=>isObj(x)&&x.op!=="post"?Object.assign({},x,{snip:""}):x)));}
   function writeBox(arr){return arr.length?wrKeep(K.outbox,JSON.stringify(arr)):rm(K.outbox);}
   function editNow(fn){const box=readOutbox();if(box===null)return {ok:false,changed:false};let next;
     try{next=fn(box.slice());}catch(e){return {ok:false,changed:false};}
     if(next==null)return {ok:true,changed:false};if(!writeBox(next))return {ok:false,changed:false};S.box=next;return {ok:true,changed:true};}
   function editOutbox(fn){return withBox(()=>editNow(fn)).then(r=>r||{ok:false,changed:false});}
-  // 다른 창이 보낼 목록을 바꿨을 때·켤 때 — 잠금 안에서 다시 읽어 화면 사본을 새로
-  function loadBox(){return withBox(()=>{migrateV1();readOutbox();return true;}).then(()=>{refreshUI();});}
-  // 넣기 — 넣고 쓴 뒤 같은 잠금 안에서 다시 읽어 들어갔는지 확인
-  function sameAdd(y,x){const a=y.data,b=x.data;return y.sv===x.sv&&y.me===x.me&&(x.op!=="post"||(a.body===b.body&&a.place===b.place))&&(x.op!=="ack"||a.memo===b.memo);}
+  // 글 쓰기 잠금 안에서 한 번 — 이 창이 쓰는 중이면 바로, 다른 창이 쓰는 중이면 하지 않음(다음 기회에)
+  function withCompose(fn){const L=env.locks;if(!L)return Promise.resolve();if(S.cl)return Promise.resolve().then(fn).catch(()=>{});
+    try{return Promise.resolve(L.request("handover-compose",{ifAvailable:true},lock=>{if(lock)return fn();})).catch(()=>{});}catch(e){return Promise.resolve();}}
+  // 다른 창이 보낼 목록을 바꿨을 때·켤 때·동기화마다 — 잠금 안에서 다시 읽어 화면 사본을 새로. 옮기기는 시작할 때의 켜기 세대·연결 번호가 잠금을 잡은
+  // 뒤에도 같을 때만(기다리는 사이 끄거나 코드를 바꾸면 하지 않음 — 감사 지적)
+  function loadBox(){const gen=S.gen,cid=S.cid,live=()=>S.on&&S.gen===gen&&S.cid===cid&&!!cid;
+    return withBox(()=>{if(!live())return false;migrateV1(cid);migrateV2(cid);stampOld(cid);readOutbox();return true;})
+      .then(()=>withCompose(()=>{if(!live())return;migrateDraft(cid);keepHeld();})).then(()=>{refreshUI();});}
+  // 넣기 — 넣고 쓴 뒤 같은 잠금 안에서 다시 읽어 들어갔는지 확인. 같은 글인지는 처음 값 전부로(설계 표 32)
+  function sameAdd(y,x){const a=y.data,b=x.data;return y.sv===x.sv&&y.me===x.me&&(x.op!=="ack"||a.memo===b.memo)&&
+    (x.op!=="post"||(a.body===b.body&&a.place===b.place&&a.scope===b.scope&&a.to.join(",")===b.to.join(",")&&a.urgent===b.urgent&&a.need===b.need));}
   function oxAdd(x){let res="fail";
     return withBox(()=>{const r=editNow(box=>{const y=box.find(z=>z.oid===x.oid);if(y){res=sameAdd(y,x)?"dup":"conflict";return null;}
         if(box.filter(y=>y.op!=="withdraw").length>=LIM.outbox){res="full";return null;}
@@ -332,10 +548,19 @@ function create(env){
   // 깨진 목록은 null(덮어쓰지 않음), 모양을 모르는 항목은 그대로 남김(보이지만 않음)
   function readFailed2(){const raw=rd(K.failed2);if(raw===undefined)return null;if(raw===null)return [];const a=parseJson(raw);return Array.isArray(a)?a:null;}
   function failedPosts(f){return f.filter(e=>validFail(e)&&e.op==="post").length;}
-  function failEntry(x,msg){const now=env.now(),m=cut(String(msg||""),LIM.msg),to={oid:x.oid,sv:x.sv||"",sid:x.me||""};
-    if(x.op==="post")return Object.assign({op:"post",id:x.id,body:x.data.body,place:x.data.place,msg:m,at:now},to);
-    let src="";if(S.cache){const it=S.cache.items.find(i=>i.id===x.id);if(it)src=it.body;}
-    return Object.assign({op:x.op,id:x.id,kind:x.op==="ack"?x.data.kind:"",snip:cut(src.replace(/\s+/g," ").trim(),40),msg:m,at:now},to);}
+  // 못 보낸 글 기록 — 글은 원문 전체(긴급·조치 필요도, 받는 사람은 [다시 쓰기]에서 다시 고름), 확인·삭제는 종류만(남의 글 본문을 남기지 않음 — 설계 표 26).
+  // 지금 사람 것이면 지금 연결 번호, 다른 서버·다른 사감 것이면 그 항목을 만든 연결 번호(지금 연결과 같거나 모양이 틀리면 어느 연결과도 같지 않은 새 번호 —
+  // 그 사람이 아니면 본문이 보이지 않게, 결정 12)
+  function failCid(x){if(bindOf(x,S.cid,S.sv,S.me)==="mine")return S.cid;if(isStr(x.cf)&&ID20_RE.test(x.cf)&&x.cf!==S.cid)return x.cf;return newId()||"Z".repeat(20);}
+  // 이 기기에 남은 못 보낸 글·초안이 지금 사람 것인지 — 쓴 사람(서버 주소 지문·사감 ID)이 적힌 항목은 그 사람인지로만(지금 사람을 아직 모르면
+  // 연결 번호로 — 같은 연결의 사람이 바뀌면 연결 번호가 새로 생김, 감사 지적), 쓴 사람이 없는 옛 기록은 연결 번호로(번호도 없으면 지금 연결 것 — 결정 12).
+  // 코드를 바꿨다 그 코드로 돌아오면 연결 번호는 새로 생기지만 같은 사람이라 보임(결정 12 "그 코드로 돌아오면 보임")
+  function ownData(o){
+    if(isStr(o.sv)&&SV_RE.test(o.sv)&&isStr(o.sid)&&SID_RE.test(o.sid))return S.sv&&S.me?o.sv===S.sv&&o.sid===S.me.id:o.cid===S.cid;
+    return o.cid===undefined||o.cid===S.cid;}
+  function failEntry(x,msg){const now=env.now(),m=cut(String(msg||""),LIM.msg),to={oid:x.oid,sv:x.sv||"",sid:x.me||"",cid:failCid(x)};
+    if(x.op==="post")return Object.assign({op:"post",id:x.id,body:x.data.body,place:x.data.place,urgent:x.data.urgent===true,need:x.data.need===true,msg:m,at:now},to);
+    return Object.assign({op:x.op,id:x.id,kind:x.op==="ack"?x.data.kind:"",snip:"",msg:m,at:now},to);}
   // 보낼 목록 → 못 보낸 글로 옮김(한 잠금 안: 못 보낸 글에 적고 → 보낼 목록에서 지움, 지우기에 실패하면 적은 것을 되돌림)
   function toFailed(x,msg){return withBox(()=>{const f=readFailed2();if(!f)return false;
       const dropBox=()=>editNow(box=>{const i=box.findIndex(y=>y.oid===x.oid);if(i<0)return null;box.splice(i,1);return box;});
@@ -347,10 +572,14 @@ function create(env){
       if(r.ok)return true;
       f.pop();if(f.length)wr(K.failed2,JSON.stringify(f));else rm(K.failed2);return false;}).then(v=>v===true);}
   function dropFailed(id,at){return withBox(()=>{const f=readFailed2();if(!f)return false;const i=f.findIndex(e=>isObj(e)&&e.id===id&&e.at===at);if(i<0)return true;
-      f.splice(i,1);return f.length?wr(K.failed2,JSON.stringify(f)):rm(K.failed2);}).then(v=>v===true);}
+      f.splice(i,1);const ok=f.length?wr(K.failed2,JSON.stringify(f)):rm(K.failed2);
+      // 자리가 났으면 옛 판에서 남은 글을 이어 옮김(결정 14)
+      if(ok&&S.on&&S.cid)migrateV2(S.cid);
+      return ok;}).then(v=>v===true);}
 
-  // ── 서버 호출(시간 제한 — 글 15초·파일 180초, 끄면 중단). 본문 = 머리 한 줄(proto·op·code·data) + (파일 올리기만) 줄바꿈 + 내용 ──
-  function call(snap,op,data,rest,ms){return new Promise(resolve=>{let done=false,ctl=null,t=null;
+  // ── 서버 호출(시간 제한 — 글 15초·파일 180초, 끄면 중단). 본문 = 머리 한 줄(proto·op·code·[who]·data) + (파일 올리기만) 줄바꿈 + 내용.
+  // who — 글 쓰기(올리기·확인·삭제·더하기)는 그 항목을 만든 사감 ID(서버가 지금 코드 주인과 다르면 쓰지 않음 — 감사 지적)
+  function call(snap,op,data,rest,ms,who){return new Promise(resolve=>{let done=false,ctl=null,t=null;
     if(snap.gen!==undefined&&!still(snap)){resolve({kind:"net"});return;}
     const stop=()=>{try{if(ctl)ctl.abort();}catch(e){}fin({kind:"net"});};
     const fin=r=>{if(done)return;done=true;try{env.clearTimeout(t);}catch(e){}S.inflight.delete(stop);resolve(r);};
@@ -358,36 +587,72 @@ function create(env){
       S.inflight.add(stop);
       if(env.AbortController)ctl=new env.AbortController();
       t=env.setTimeout(stop,ms||LIM.timeout);
-      const head=JSON.stringify({proto:PROTO,op,code:snap.code,data});
+      const head=JSON.stringify(who?{proto:PROTO,op,code:snap.code,who,data}:{proto:PROTO,op,code:snap.code,data});
       const p=env.fetch(snap.url,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:rest==null?head:head+"\n"+rest,
         cache:"no-store",credentials:"omit",redirect:"follow",signal:ctl?ctl.signal:undefined});
       Promise.resolve(p).then(r=>r.text().then(t2=>({kind:"resp",status:r.status,body:parseJson(t2)}))).then(fin,()=>fin({kind:"net"}));
     }catch(e){fin({kind:"net"});}
   });}
 
-  function snapNow(){return {gen:S.gen,agen:S.agen,cf:S.runCf,url:S.cfg.url,code:S.cfg.code,place:S.cfg.place};}
-  function keyOf(c){return c.url+"\n"+c.code;}
+  function snapNow(){return {gen:S.gen,agen:S.agen,cid:S.cid,url:S.cfg.url,code:S.cfg.code,place:S.cfg.place};}
+  function keyOf(c){return c.url+"\n"+c.code+"\n"+c.cid;}
   // 다른 창에서 끄기·지우기·코드 변경을 했으면 여기서 멈춤(설정을 읽지 못할 때는 하던 대로 — 끈 것과 구별)
   function still(snap){if(!S.on||S.gen!==snap.gen||S.agen!==snap.agen)return false;const raw=rd(K.cfg);if(raw===undefined)return true;
-    const c=parseCfg(raw);if(c.enabled&&c.url===snap.url&&c.code===snap.code)return true;apply();return false;}
+    const c=fillCid(parseCfg(raw));if(c.enabled&&c.url===snap.url&&c.code===snap.code&&c.cid===snap.cid)return true;apply();return false;}
+  // 응답의 사감 — 이 연결 번호로 처음 확인한 사감 ID를 설정에 적어 둠(연결 번호 하나 = 한 사람). 앞서 확인한 ID와 다른 ID가 오면(시트에서 코드 주인이
+  // 바뀜) 쓰던 글은 앞사람에게 묶어 저장하고 글 쓰기를 내린 뒤 연결 번호를 새로 만들어 다시 켬 — 켜기 세대가 바뀌어 늦게 온 앞사람 응답은 버려지고,
+  // 앞사람의 받은 글·초안·못 보낸 글은 새 사람에게 보이지 않음(설계 표 25, 감사 지적). 이 응답을 계속 써도 되면 true
   function learnMe(me){
-    if(S.me&&S.me.id===me.id&&S.me.name===me.name)return;
-    if((!S.me||S.me.id!==me.id)&&S.box.length)S.again=true;
-    S.me={id:me.id,name:me.name};
+    const raw=rd(K.cfg),cfg=fillCid(parseCfg(raw)),bound=cfg.cid===S.cid?cfg.sid:"",prev=(S.me&&S.me.id)||bound;
+    if(prev&&prev!==me.id){changeOwner(cfg,prev);return false;}
+    if(!bound&&raw&&cfg.cid===S.cid&&ready(cfg)){cfg.sid=me.id;wrKeep(K.cfg,JSON.stringify(cfg));}
+    if(S.me&&S.me.id===me.id&&S.me.name===me.name&&S.me.team===me.team)return true;
+    const first=!S.me;
+    if(first&&S.box.length)S.again=true;
+    S.me={id:me.id,name:me.name,team:me.team};
     if(S.cache)saveCache();
+    if(first)stampDraft();
+    return true;
   }
+  function changeOwner(cfg,prev){
+    if(S.draft){const d=S.draft;if(!d.sid&&S.sv){d.sv=S.sv;d.sid=prev;}saveDraft();if(S.draftWarn)S.held=d;S.draft=null;S.draftWarn="";S.cmsg="";dropCompose();}
+    S.agen++;abortAll();S.cache=null;rm(K.cache);S.me=null;S.add=null;S.exp.clear();S.pick="";S.popKey="";
+    if(ready(cfg)&&cfg.cid===S.cid){const id=newId();
+      if(id){cfg.cid=id;cfg.sid="";if(wrKeep(K.cfg,JSON.stringify(cfg))){apply();return;}}
+      // 새 연결 번호를 적지 못함 — 이 연결을 막음(받은 글·글 쓰기 없음, 설정에서 코드를 다시 저장하면 풀림)
+      onAuth();S.lastErr="개인 코드의 주인이 바뀌었습니다 — 설정에서 코드를 다시 저장해 주세요";refreshUI();return;}
+    apply();}
+  // 처음 확인한 사감 — 이 연결에서 그 전에 쓴 초안(쓴 사람 칸이 빔)에 쓴 사람을 적음(코드를 바꿨다 돌아와도 보이게 — 감사 지적)
+  function stampDraft(){if(!S.sv||!S.me)return;if(S.draft){saveDraft();return;}const cid=S.cid,sv=S.sv,sid=S.me.id;
+    withCompose(()=>{if(S.cid!==cid||S.draft)return;const d=readDraft();if(!d||d.cid!==cid||d.sid)return;d.sv=sv;d.sid=sid;wrKeep(K.draft,JSON.stringify(d));});}
+  // 저장하지 못한 채 다른 연결로 넘어간 초안(쓴 사람에게 묶음) — 초안 칸이 비었거나 같은 초안(같은 번호)의 앞 판이면 저장, 그 사람이 돌아오면 글 쓰기에서 이어 씀(감사 지적)
+  function keepHeld(){if(!S.held||S.draft)return;const r=rd(K.draft);if(r===undefined)return;
+    if(r!==null){const d=parseJson(r);if(!isObj(d)||d.id!==S.held.id)return;}
+    if(wrKeep(K.draft,JSON.stringify(S.held)))S.held=null;}
   // 서버 주소 지문(SHA-256 앞 16자) — 보낼 곳 묶기
   function svHash(url){try{return Promise.resolve(env.sha256(url)).then(h=>isStr(h)&&HEX64_RE.test(h)?h.slice(0,16):"",()=>"");}catch(e){return Promise.resolve("");}}
 
-  function cacheAdd(x){if(!S.cache||!S.me)return;const d=x.data;if(S.cache.items.some(i=>i.id===d.id))return;
-    S.cache.items.unshift({id:d.id,at:kstStamp(env.now()),date:d.date,time:d.time,place:d.place.trim(),sid:S.me.id,name:S.me.name,body:d.body,acks:[]});
-    S.cache.items=S.cache.items.slice(0,LIM.cache);saveCache();}
-  function cacheAck(x){if(!S.cache||!S.me)return;const d=x.data;const it=S.cache.items.find(i=>i.id===d.id);
-    if(!it||it.acks.some(a=>a.sid===S.me.id&&a.kind===d.kind))return;
-    it.acks.push({sid:S.me.id,name:S.me.name,kind:d.kind,at:kstStamp(env.now()),memo:d.kind==="done"?(d.memo||"").trim():""});saveCache();}
+  function teamName(id){const t=S.cache&&S.cache.team.find(y=>y.id===id);return t?t.name:"";}
+  // 올린 글 — 서버가 확정해 돌려준 글(받는 사람 이름 포함)만 넣음. 남길 글 기준은 목록과 같음(설계 표 20), 넣어서 미조치가 한도(150)를 넘으면
+  // 잘린 미조치가 있다고 표시하고 다음 목록이 확정(감사 지적)
+  function cacheAdd(x,item){if(!S.cache||!S.me)return;const it=itemOk(item)?cleanItem(item):null;if(!it||it.id!==x.id||S.cache.items.some(i=>i.id===it.id))return;
+    const all=[it].concat(S.cache.items);if(all.filter(isOpen).length>LIM.openMax)S.cache.openMore=true;
+    S.cache.items=keepList(all);saveCache();}
+  // 확인은 내 기록, 조치 완료는 서버가 돌려준 기록(먼저 누른 한 사람 — 설계 표 15)
+  function cacheAck(x,done){if(!S.cache||!S.me)return;const d=x.data;const it=S.cache.items.find(i=>i.id===d.id);if(!it)return;
+    if(d.kind==="ack"){if(it.acks.some(a=>a.sid===S.me.id))return;it.acks.push({sid:S.me.id,name:S.me.name,at:kstStamp(env.now())});}
+    else{const c=cleanDone(done);if(!c)return;it.done=c;}
+    saveCache();}
   function cacheDrop(id){if(!S.cache)return;const n=S.cache.items.length;S.cache.items=S.cache.items.filter(i=>i.id!==id);if(S.cache.items.length!==n)saveCache();}
-  async function onSent(x){await oxRemove(x.oid);
-    if(x.op==="post"){cacheAdd(x);if(x.from)await dropFailed(x.from.id,x.from.at);}else if(x.op==="ack")cacheAck(x);else cacheDrop(x.id);}
+  // 보낸 뒤 — 서버가 "이미 지워진 글"(gone)이라고 하면 화면에 만들어 넣지 않고 받아 둔 목록에서도 뺌(감사 지적)
+  async function onSent(x,b){await oxRemove(x.oid);const gone=b.gone===true;
+    if(x.op==="post"){if(gone)cacheDrop(x.id);else cacheAdd(x,b.item);if(x.from)await dropFailed(x.from.id,x.from.at);}
+    else if(x.op==="ack"){if(gone)cacheDrop(x.id);else cacheAck(x,b.done);}else cacheDrop(x.id);}
+  // 응답 모양 — 작업마다 확정 기록(올린 글·조치 완료) 또는 지워진 글 표시가 꼭 있어야 성공(둘 다 없으면 보낼 목록에 남기고 다시 — 설계 표 36, 감사 지적)
+  function shapeOf(x){
+    if(x.op==="post")return b=>b.gone===true||(itemOk(b.item)&&b.item.id===x.id);
+    if(x.op==="ack"&&x.data.kind==="done")return b=>b.gone===true||!!cleanDone(b.done);
+    return null;}
 
   // 보낼 목록을 앞에서부터 하나씩 보냄 — 같은 글 번호는 앞 항목이 막히면 뒤도 멈춤, 다른 서버·다른 사감용은 못 보낸 글로
   async function sendAll(snap){
@@ -397,16 +662,20 @@ function create(env){
       const box=await withBox(readOutbox);if(!box)return "local";
       if(!still(snap))return "stale";
       let x=null,b="";
-      for(const y of box){if(tried.has(y.oid)||skip.has(y.id))continue;b=bindOf(y,snap.cf,S.sv,S.me);if(b==="mine"||b==="other"){x=y;break;}skip.add(y.id);}
+      for(const y of box){if(tried.has(y.oid)||skip.has(y.id))continue;b=bindOf(y,snap.cid,S.sv,S.me);if(b==="mine"||b==="other"){x=y;break;}skip.add(y.id);}
       if(!x)break;
       tried.add(x.oid);
       if(b==="other"){if(await toFailed(x,"다른 서버나 다른 사감용 글이라 보내지 않았습니다"))rejected++;else skip.add(x.id);continue;}
       if(x.op==="post"&&!x.att&&!(await markAtt(x.oid))){skip.add(x.id);continue;}
-      const j=judge(await call(snap,x.op,x.data),null);
+      const j=judge(await call(snap,x.op,x.data,null,null,x.me),shapeOf(x));
       if(!still(snap))return "stale";
       if(j.k==="net")return "net";
       if(j.k==="auth")return "auth";
-      if(j.k==="ok"){learnMe(j.me);await onSent(x);continue;}
+      // 판이 다름 — 항목은 그대로 두고 멈춤(못 보낸 글로 옮기지 않음 — 설계 표 28)
+      if(j.k==="proto")return "proto";
+      // 개인 코드의 주인이 바뀜 — 항목은 그대로 두고 목록을 다시 받아 새 주인을 확인
+      if(j.k==="who")return "who";
+      if(j.k==="ok"){if(!learnMe(j.me))return "stale";await onSent(x,j.body);continue;}
       if(j.k==="reject"){
         if(x.op==="withdraw"&&j.err==="bad"){await oxRemove(x.oid);cacheDrop(x.id);continue;}
         rejected++;
@@ -418,24 +687,49 @@ function create(env){
     if(rejected&&still(snap))say("보내지 못한 글이 있습니다 — 업무 공유에서 확인하세요");
     return "done";
   }
+  // 목록 — 글·팀 명단의 칸이 모두 맞는 응답만 받음(볼 수 있는 범위·미조치 판단 칸이 빠지면 받아 둔 목록을 그대로 — 감사 지적).
+  // 요청하는 사이 다른 창이 이 연결의 인증 실패를 알렸으면 막기 전에 만든 성공 응답일 수 있어 버리고 멈춤, 막힌 표시는 그 표시가 있은 뒤 시작한 요청이 성공할 때만 지움
   async function fetchList(snap){
-    const j=judge(await call(snap,"list",{}),b=>Array.isArray(b.items));
+    const blk=rd(K.block);
+    const j=judge(await call(snap,"list",{}),b=>Array.isArray(b.items)&&b.items.every(itemOk)&&Array.isArray(b.team)&&cleanTeam(b.team).length===b.team.length&&Array.isArray(b.phrases));
     if(!still(snap))return;
-    if(j.k==="ok"){learnMe(j.me);S.cache={cf:snap.cf,u:snap.url,me:S.me,items:cleanList(j.body.items),at:env.now()};saveCache();
-      S.lastOk=env.now();S.lastErr="";S.authBlocked="";refreshUI();schedulePopup();return;}
+    if(j.k==="ok"){const nb=rd(K.block);
+      if(nb===S.cid&&blk!==S.cid){onAuth();return;}
+      if(!learnMe(j.me))return;
+      S.cache={cid:snap.cid,u:snap.url,me:S.me,items:cleanList(j.body.items),team:cleanTeam(j.body.team),phrases:cleanPhrases(j.body.phrases),openMore:j.body.openMore===true,at:env.now()};
+      if(saveCache()&&nb!=null&&nb===blk)rm(K.block);
+      S.lastOk=env.now();S.lastErr="";S.authBlocked="";S.protoBad=false;await checkSent();if(!still(snap))return;refreshUI();schedulePopup();return;}
     if(j.k==="auth"){onAuth();return;}
-    S.lastErr=j.k==="net"?"연결 안 됨":(j.msg||"서버 오류");refreshUI();
+    if(j.k==="proto"){S.protoBad=true;S.lastErr=PROTO_MSG;refreshUI();return;}
+    S.lastErr=j.k==="net"?"연결 안 됨":(j.smsg||j.msg||"서버 오류");refreshUI();
   }
-  // 인증 실패 — 받은 목록·이름·파일 목록·진행 중 파일 작업을 버림
-  function onAuth(){S.agen++;abortAll();S.authBlocked=S.runCf;S.cache=null;S.me=null;rm(K.cache);S.lastErr="개인 코드를 확인하세요";S.F=freshF();S.fgen++;refreshUI();renderFiles();}
+  // 옛 판(v2)에서 옮긴 글 중 서버에 닿았을 수 있는 것 — 판 3 목록에 같은 내 글로 있으면 빼고 알림(설계 표 31).
+  // 그 글을 쓴 사람(같은 서버·같은 사감 ID)의 목록으로만 판정 — 다른 사람·다른 서버 글의 표시는 그대로 둠
+  function checkSent(){if(!S.cache||!S.me||!S.sv||!env.locks)return Promise.resolve();const items=S.cache.items,me=S.me.id,sv=S.sv;let gone=0;
+    // 같은 번호·같은 작성자·같은 본문·같은 근무지가 목록에 있을 때만 이미 올라간 것으로 봄 — 없거나 다르면(목록 한도로 밀렸거나 고쳐 쓴 글) 원문과 "올라갔는지
+    // 확인하지 못했습니다" 표시를 그대로 둠(감사 지적)
+    const up=e=>validFail(e)&&e.op==="post"&&e.chk!==undefined&&e.sid===me&&e.sv===sv&&items.some(i=>i.id===e.id&&i.sid===me&&i.body===e.body&&i.place===e.place.trim());
+    return withBox(()=>{const f=readFailed2();if(!f||!f.some(up))return;
+      const g=f.filter(e=>!up(e));gone=f.length-g.length;
+      if(!(g.length?wrKeep(K.failed2,JSON.stringify(g)):rm(K.failed2)))gone=0;}).then(()=>{if(gone)say(`이미 올라간 글 ${gone}건을 못 보낸 글에서 뺐습니다`);});}
+  // 인증 실패 — 받은 목록·이름·팀·파일 목록·진행 중 파일 작업을 버림, 막힌 연결 번호를 적어 다른 탭도 멈춤
+  // 이미 떠 있는 "확인 안 한 글" 알림도 닫음(감사 지적)
+  function onAuth(){S.agen++;abortAll();S.authBlocked=S.cid;wipeCache(S.cid);S.me=null;S.lastErr="개인 코드를 확인하세요";S.F=freshF();S.fgen++;S.add=null;S.exp.clear();S.pick="";
+    if(env.doc&&isShown("ho-pop")){try{env.closeOv("ho-pop");}catch(e){}}
+    refreshUI();renderFiles();}
   // 코드가 막힌 동안은 보내지 않고 목록만 물어봄 — 다시 통하면 그때 보냄
   async function syncOnce(snap){
     if(!S.sv){const h=await svHash(snap.url);if(!still(snap))return;S.sv=h;}
+    // 옛 판에서 남은 글·지우지 못한 옛 기록·저장하지 못한 초안을 동기화마다 다시 옮김(자리가 나면 — 결정 14, 감사 지적)
+    await loadBox();if(!still(snap))return;
     if(!S.authBlocked){
       const r=await sendAll(snap);
       if(r==="stale"||!still(snap))return;
       if(r==="auth"){onAuth();return;}
       if(r==="net"){S.lastErr="연결 안 됨";refreshUI();return;}
+      if(r==="proto"){S.protoBad=true;S.lastErr=PROTO_MSG;refreshUI();return;}
+      // 코드 주인이 바뀜 — 보내지 않고 목록으로 새 주인을 확인한 뒤 한 번 더(남은 항목은 다른 사감용으로 못 보낸 글로 감)
+      if(r==="who")S.again=true;
     }
     const was=S.authBlocked;
     await fetchList(snap);
@@ -466,27 +760,38 @@ function create(env){
   function start(){if(S.started)return;S.started=true;apply();}
   function apply(){const cfg=loadCfg();const key=cfg.enabled?keyOf(cfg):"";
     if(S.on&&key!==S.runKey)teardown();
-    if(cfg.enabled&&!S.on)turnOn(cfOf(cfg.url,cfg.code),key);else if(S.on)refreshUI();
+    if(cfg.enabled&&!S.on&&cfg.cid)turnOn(cfg.cid,key);else if(S.on)refreshUI();
     updateSettingsStatus();}
-  function turnOn(cf,key){S.on=true;S.gen++;S.runCf=cf;S.runKey=key;S.box=[];S.sv="";S.authBlocked="";S.lastErr="";S.cache=loadCache();S.me=S.cache?S.cache.me:null;S.lastOk=S.cache?S.cache.at:0;
-    // 근무일지 공유(옛 판)의 "공유됨" 표시는 더 쓰지 않음
+  function turnOn(cid,key){
+    // 끌 때 저장하지 못해 메모리에 남긴 초안이 다른 연결 것이면 한 번 더 저장해 보고 글 쓰기에서 내림(다음 사람 화면에 그리지 않음 — 결정 12).
+    // 그래도 저장하지 못하면 쓴 사람에게 묶어 메모리에 둠 — 그 사람이 돌아오면 이어 쓰고, 자리가 나면 저장(감사 지적)
+    if(S.draft&&S.draft.cid!==cid){const d=S.draft;saveDraft();if(S.draftWarn)S.held=d;S.draft=null;S.draftWarn="";dropCompose();}
+    S.on=true;S.gen++;S.cid=cid;S.runKey=key;S.box=[];S.sv="";S.authBlocked="";S.protoBad=false;S.lastErr="";S.cache=loadCache();S.me=S.cache?S.cache.me:null;S.lastOk=S.cache?S.cache.at:0;
+    // 근무일지 공유(옛 판)의 "공유됨" 표시·범위 정보 없는 옛 받아 둔 목록은 더 쓰지 않음
     if(rd(K.shared)!=null)rm(K.shared);
+    if(rd(K.cache1)!=null)rm(K.cache1);
     buildUI();
     S.timer=env.setInterval(()=>{sync();},LIM.interval);
     if(env.doc){S.visH=()=>{try{if(env.doc.visibilityState==="visible"&&env.now()-S.lastFetchAt>LIM.visibleGap)sync();}catch(e){}};env.doc.addEventListener("visibilitychange",S.visH);}
-    if(env.listen){try{S.stOff=env.listen(e=>{try{if(!e||e.key===null||e.key===K.cfg)apply();else if(e.key===K.outbox||e.key===K.outbox1||e.key===K.failed2)loadBox();}catch(x){}});}catch(e){S.stOff=null;}}
+    // 다른 탭의 인증 실패(막힌 연결 번호)는 이 탭도 바로 멈추고 받은 글을 비움(설계 표 21) — 저장소 알림(바뀐 값 그대로)과 탭 사이 방송(저장 공간을 쓰지 않음) 두 길
+    if(env.bc){try{const c=env.bc("handover");c.onmessage=ev=>{try{const m=ev&&ev.data;if(isObj(m)&&m.t==="block"&&isStr(m.cid))blocked(m.cid);}catch(x){}};S.bc=c;}catch(e){S.bc=null;}}
+    if(env.listen){try{S.stOff=env.listen(e=>{try{if(!e||e.key===null||e.key===K.cfg)apply();
+      else if(e.key===K.block)blocked(e.newValue!==undefined?e.newValue:rd(K.block));
+      else if(e.key===K.outbox||e.key===K.outbox1||e.key===K.outbox2||e.key===K.failed2)loadBox();}catch(x){}});}catch(e){S.stOff=null;}}
     refreshUI();loadBox();sync();}
   function teardown(){S.on=false;S.gen++;S.fgen++;
     if(S.timer!=null){try{env.clearInterval(S.timer);}catch(e){}S.timer=null;}
     S.timers.forEach(t=>{try{env.clearTimeout(t);}catch(e){}});S.timers.clear();
     if(S.visH&&env.doc){try{env.doc.removeEventListener("visibilitychange",S.visH);}catch(e){}}S.visH=null;
     if(S.stOff){try{S.stOff();}catch(e){}S.stOff=null;}
+    if(S.bc){try{S.bc.close();}catch(e){}S.bc=null;}
     abortAll();
-    S.cache=null;S.me=null;S.runCf="";S.runKey="";S.box=[];S.sv="";S.lastErr="";S.authBlocked="";S.lastOk=0;S.again=false;S.popTries=0;
+    S.cache=null;S.me=null;S.cid="";S.runKey="";S.box=[];S.sv="";S.lastErr="";S.authBlocked="";S.protoBad=false;S.lastOk=0;S.again=false;S.popTries=0;
     if(S.draft&&S.draftWarn)saveDraft();
     if(!(S.draft&&S.draftWarn)){S.draft=null;S.draftWarn="";dropCompose();}
-    S.F=freshF();S.cmsg="";S.tab="post";
+    S.F=freshF();S.cmsg="";S.tab="post";S.filter="all";S.pick="";S.q="";S.exp.clear();S.add=null;S.phCat="";
     removeUI();}
+  function blocked(cid){if(S.on&&cid===S.cid&&S.authBlocked!==S.cid)onAuth();}
   function abortAll(){[...S.inflight].forEach(f=>{try{f();}catch(e){}});S.inflight.clear();}
   function later(fn,ms){const t=env.setTimeout(()=>{S.timers.delete(t);try{fn();}catch(e){}},ms);S.timers.add(t);return t;}
 
@@ -498,14 +803,17 @@ function create(env){
     if(code.length!==12)return "개인 코드는 12자입니다(줄표는 빼도 됩니다)";
     if(!CODE_RE.test(code))return "개인 코드에 쓰지 않는 글자가 있습니다(영문 I·O, 숫자 0·1은 없습니다)";
     const place=isStr(o.place)?o.place.trim():"";if(place.length>LIM.place)return "근무지는 30자까지입니다";
-    const same=ready(cur)&&cur.url===url&&cur.code===code;
+    const same=ready(cur)&&cur.url===url&&cur.code===code&&!!cur.cid;
     if(ready(cur)&&!same&&!ask("아직 보내지 못한 글이 있을 수 있습니다 — 다른 서버나 다른 사감으로 바꾸면 그 글은 보내지 않고 '못 보낸 글'로 옮깁니다. 바꿀까요?"))return "바꾸지 않았습니다";
-    if(!wr(K.cfg,JSON.stringify({enabled:cur.enabled,url,code,place})))return "설정을 저장하지 못했습니다(저장 공간)";
+    // 주소·코드를 바꾸면 새 연결 번호(앞 연결의 받아 둔 목록·초안·못 보낸 글과 섞이지 않음 — 설계 표 24·27)
+    const cid=same?cur.cid:newId();if(!cid)return "설정을 저장하지 못했습니다(번호를 만들지 못함) — 앱을 다시 열어 주세요";
+    // 같은 연결이면 이 연결로 처음 확인한 사감 ID도 그대로(근무지만 바꿔도 주인 확인이 풀리지 않게)
+    if(!wr(K.cfg,JSON.stringify({enabled:cur.enabled,url,code,place,cid,sid:same?cur.sid:""})))return "설정을 저장하지 못했습니다(저장 공간)";
     if(!same){abortAll();S.tseq++;rm(K.cache);}
     apply();return "저장했습니다";
   }
   function setEnabled(on){const cur=readCfg();if(on&&!ready(cur))return "주소와 개인 코드를 먼저 저장하세요";
-    const v=JSON.stringify({enabled:!!on,url:cur.url,code:cur.code,place:cur.place});
+    const v=JSON.stringify({enabled:!!on,url:cur.url,code:cur.code,place:cur.place,cid:cur.cid,sid:cur.sid});
     if(on){if(!wr(K.cfg,v))return "설정을 저장하지 못했습니다(저장 공간)";apply();return "켰습니다";}
     // 끄기는 저장보다 먼저 멈춤 — 저장 공간이 없으면 받아 둔 목록을 비우고, 그래도 안 되면 설정을 지움
     if(S.on)teardown();
@@ -520,24 +828,34 @@ function create(env){
     const j=judge(await call({url:cfg.url,code:cfg.code},"list",{}),b=>Array.isArray(b.items));
     if(j.k==="ok")return `${j.me.name} 님으로 연결됨`;
     if(j.k==="net")return "연결 안 됨 — 인터넷과 웹 앱 주소(배포 권한 ‘모든 사용자’)를 확인하세요";
-    if(j.k==="auth"){if(S.on&&keyOf(cfg)===S.runKey)onAuth();return "개인 코드를 확인하세요 — 코드가 틀렸거나 중지된 사감입니다";}
+    // 시험한 주소·코드가 지금 설정이면 켜짐과 상관없이 받아 둔 목록을 지움(설계 표 23)
+    if(j.k==="auth"){if(S.on&&keyOf(cfg)===S.runKey)onAuth();else{const c=readCfg();if(c.url===cfg.url&&c.code===cfg.code)wipeCache(c.cid);}return "개인 코드를 확인하세요 — 코드가 틀렸거나 중지된 사감입니다";}
+    if(j.k==="proto")return PROTO_MSG;
+    if(j.k==="retry"&&j.maint)return j.smsg;
     if(j.k==="retry"&&j.busy)return "서버가 바쁩니다 — 잠시 뒤 다시 시험하세요";
     if(j.k==="reject")return "서버가 받지 않았습니다 — "+j.msg;
     return "서버 응답이 이상합니다 — 운영자에게 알려 주세요";}
 
   // ── 보내지 못하는 항목 ──
   // 다른 서버·다른 사감용인데 못 보낸 글로 옮기지 못한 항목(못 보낸 글이 가득 찼거나 저장 공간) — 화면에 보이고 버릴 수 있게
-  function stuckItems(){return S.on?S.box.filter(x=>bindOf(x,S.runCf,S.sv,S.me)==="other"):[];}
+  function stuckItems(){return S.on?S.box.filter(x=>bindOf(x,S.cid,S.sv,S.me)==="other"):[];}
   async function dropStuck(oid){if(!S.on||!env.locks)return "";
     if(!ask("이 항목을 버릴까요? 서버로 보내지 않고 지웁니다."))return "";
-    const r=await editOutbox(box=>{const i=box.findIndex(x=>x.oid===oid&&bindOf(x,S.runCf,S.sv,S.me)==="other");if(i<0)return null;box.splice(i,1);return box;});
+    const r=await editOutbox(box=>{const i=box.findIndex(x=>x.oid===oid&&bindOf(x,S.cid,S.sv,S.me)==="other");if(i<0)return null;box.splice(i,1);return box;});
     if(!r.ok)return "지우지 못했습니다(저장 공간)";
     refreshUI();return "";}
 
-  // ── 글 쓰기(업무 공유 창 안) — 쓰는 글은 초안으로 바로 저장, 보낼 목록에 들어간 것을 확인했을 때나 [취소] 때만 비움(규칙 m) ──
+  // ── 글 쓰기(업무 보드 안) — 쓰는 글은 초안으로 바로 저장, 보낼 목록에 들어간 것을 확인했을 때나 [취소] 때만 비움(규칙 m) ──
+  // 초안 v2 = 본문·근무지·범위·직접 고른 사람·긴급·조치 필요·[다시 쓰기] 원문·연결 번호(다른 연결의 초안은 본문을 숨기고 버리기만 — 결정 12)
   function readDraft(){const d=parseJson(rd(K.draft));if(!isObj(d)||!isStr(d.id)||!ID20_RE.test(d.id)||!isStr(d.body)||!isStr(d.place))return null;
     const from=isObj(d.from)&&isStr(d.from.id)&&HID_RE.test(d.from.id)&&okMs(d.from.at)?{id:d.from.id,at:d.from.at}:null;
-    return {id:d.id,body:cut(d.body,LIM.body),place:cut(d.place,LIM.place),from};}
+    const pick=Array.isArray(d.pick)?sidSort(d.pick.filter((y,i,a)=>isStr(y)&&SID_RE.test(y)&&a.indexOf(y)===i)).slice(0,LIM.to):[];
+    return {id:d.id,body:cut(d.body,LIM.body),place:cut(d.place,LIM.place),scope:SCOPES.indexOf(d.scope)>=0?d.scope:"",pick,urgent:d.urgent===true,need:d.need===true,from,
+      cid:isStr(d.cid)&&ID20_RE.test(d.cid)?d.cid:"",sv:isStr(d.sv)&&SV_RE.test(d.sv)?d.sv:"",sid:isStr(d.sid)&&SID_RE.test(d.sid)?d.sid:""};}
+  // 초안은 연결 번호와 함께 쓴 사람(서버 주소 지문·사감 ID — 알 때)을 적음(그 코드로 돌아오면 다시 보이게 — 결정 12)
+  function newDraft(o){const id=newId();if(!id)return null;
+    return {id,body:cut(o.body||"",LIM.body),place:cut(o.place||"",LIM.place),scope:"",pick:[],urgent:o.urgent===true,need:o.need===true,from:o.from||null,cid:S.cid,
+      sv:S.sv&&S.me?S.sv:"",sid:S.sv&&S.me?S.me.id:""};}
   // 글 쓰기 잠금 — "ok"(잡음·이미 잡고 있음), "busy"(다른 창이 쓰는 중), "fail"(잠금 오류)
   function takeCompose(){const L=env.locks;if(!L)return Promise.resolve("fail");if(S.cl)return Promise.resolve("ok");
     return new Promise(ok=>{let got=false;
@@ -547,26 +865,47 @@ function create(env){
   function dropCompose(){const c=S.cl;S.cl=null;if(c){try{c.rel();}catch(e){}}}
   const COMPOSE_BUSY="다른 창에서 글을 쓰고 있습니다 — 그 창에서 이어 쓰거나 그 창을 닫은 뒤 다시 누르세요";
   const COMPOSE_FAIL="글 쓰기를 열지 못했습니다(탭 사이 잠금 오류) — 앱을 다시 열어 주세요";
-  function saveDraft(){if(!S.draft)return;S.draftWarn=wrKeep(K.draft,JSON.stringify(S.draft))?"":"쓰던 글을 저장하지 못했습니다(저장 공간) — 올리기 전에 앱을 닫지 마세요";}
-  // pre — [다시 쓰기]로 채울 원문({body, place, from}), 없으면 쓰던 글 또는 새 글
+  function saveDraft(){if(!S.draft)return;const d=S.draft;if(d.cid===S.cid&&S.sv&&S.me&&!d.sid){d.sv=S.sv;d.sid=S.me.id;}S.draftWarn=wrKeep(K.draft,JSON.stringify(S.draft))?"":"쓰던 글을 저장하지 못했습니다(저장 공간) — 올리기 전에 앱을 닫지 마세요";}
+  const OTHER_DRAFT="다른 개인 코드로 쓰던 글이 있습니다(내용은 숨김 — 그 코드로 돌아오면 보입니다). 버리고 새로 쓸까요?";
+  // pre — [다시 쓰기]로 채울 원문({body, place, urgent, need, from} — 받는 사람은 비워 다시 고르게), 없으면 쓰던 글 또는 새 글
   async function openCompose(pre){if(!S.on)return "";if(!env.locks)return NO_LOCKS;if(S.posting)return "";
     const gen=S.gen;
     const g=await takeCompose();if(g!=="ok")return g==="busy"?COMPOSE_BUSY:COMPOSE_FAIL;
     if(!S.on||S.gen!==gen){if(!S.draft)dropCompose();return "";}
-    if(!S.draft)S.draft=readDraft();
+    // 저장하지 못한 채 넘어갔던 이 사람의 초안(held)이 있으면 그것부터 — 저장 칸의 초안이 다른 사람 것이면 아래에서 묻고 비운 뒤(감사 지적)
+    if(!S.draft){const d0=readDraft(),h=S.held&&ownData(S.held)?S.held:null;if(h&&(!d0||ownData(d0))){S.draft=h;S.held=null;}else S.draft=d0;}
+    if(S.draft&&!ownData(S.draft)){if(!ask(OTHER_DRAFT)){S.draft=null;dropCompose();return "";}S.draft=null;S.draftWarn="";rm(K.draft);
+      if(S.held&&ownData(S.held)){S.draft=S.held;S.held=null;}}
+    // 같은 사람이 새 연결로 돌아옴 — 초안을 지금 연결로 옮김(아래 저장에서 적음)
+    if(S.draft)S.draft.cid=S.cid;
     if(pre){if(S.draft&&S.draft.body.trim()&&!ask("쓰던 글이 있습니다 — 그 글을 지우고 이 글로 다시 쓸까요?"))return "";
-      const id=newId();if(!id)return "글 번호를 만들지 못했습니다 — 앱을 다시 열어 주세요";
-      S.draft={id,body:cut(pre.body,LIM.body),place:cut(pre.place,LIM.place),from:pre.from||null};}
-    else if(!S.draft){const id=newId();if(!id)return "글 번호를 만들지 못했습니다 — 앱을 다시 열어 주세요";
-      S.draft={id,body:"",place:(S.cfg&&S.cfg.place)||"",from:null};}
-    S.cmsg="";saveDraft();renderCompose();return "";}
-  function editDraft(o){if(!S.draft||S.posting||!isObj(o))return;
-    if(isStr(o.body))S.draft.body=cut(o.body,LIM.body);
-    if(isStr(o.place))S.draft.place=cut(o.place,LIM.place);
-    saveDraft();S.cmsg="";paintComposeMsg();}
+      const d=newDraft(pre);if(!d)return "글 번호를 만들지 못했습니다 — 앱을 다시 열어 주세요";S.draft=d;}
+    else if(!S.draft){const d=newDraft({place:(S.cfg&&S.cfg.place)||""});if(!d)return "글 번호를 만들지 못했습니다 — 앱을 다시 열어 주세요";S.draft=d;}
+    S.cmsg="";S.caret=false;S.phCat="";saveDraft();renderCompose();renderInbox();return "";}
+  // o — body·place(글자), scope(범위), toggle(직접 고르기 한 사람 넣고 빼기), urgent·need(켜고 끄기)
+  function editDraft(o){const d=S.draft;if(!d||S.posting||!isObj(o))return;let parts=false;
+    if(isStr(o.body))d.body=cut(o.body,LIM.body);
+    if(isStr(o.place))d.place=cut(o.place,LIM.place);
+    if(isStr(o.scope)&&SCOPES.indexOf(o.scope)>=0){d.scope=o.scope;parts=true;}
+    if(isStr(o.toggle)&&SID_RE.test(o.toggle)){const i=d.pick.indexOf(o.toggle);if(i>=0)d.pick.splice(i,1);else if(d.pick.length<LIM.to)d.pick=sidSort(d.pick.concat([o.toggle]));parts=true;}
+    if(typeof o.urgent==="boolean"){d.urgent=o.urgent;parts=true;}
+    if(typeof o.need==="boolean"){d.need=o.need;parts=true;}
+    saveDraft();S.cmsg="";if(parts)renderCompose();else paintComposeMsg();}
+  // 자주 쓰는 문장 — 본문 커서 자리에(글 칸을 누른 적이 없으면 끝에) 넣음
+  function insertPhrase(t){const d=S.draft;if(!d||S.posting||!isStr(t))return;const ta=byId("ho-c-text"),b=d.body;let at=b.length,end=b.length;
+    if(S.caret&&ta&&Number.isInteger(ta.selectionStart)&&Number.isInteger(ta.selectionEnd)){at=Math.min(ta.selectionStart,b.length);end=Math.max(at,Math.min(ta.selectionEnd,b.length));}
+    // 고른 자리 밖의 본문은 그대로 두고, 자리가 모자라면 넣을 문장만 줄임 — 한 글자도 못 넣으면 넣지 않고 알림(감사 지적)
+    const ins=cut((at===b.length&&b&&!/\s$/.test(b)?" ":"")+t,Math.max(0,LIM.body-(b.length-(end-at))));
+    if(!ins.trim()){S.cmsg="본문이 2000자라 문장을 더 넣을 수 없습니다";paintComposeMsg();return;}
+    const nb=b.slice(0,at)+ins+b.slice(end);
+    editDraft({body:nb});if(ta){ta.value=nb;try{const p=Math.min(at+ins.length,nb.length);ta.focus();ta.setSelectionRange(p,p);}catch(e){}}}
+  // 지금 쓰는 글의 받는 사람 — 팀원 목록을 아직 못 받았으면 null
+  function draftTo(d){if(!S.cache||!S.me)return null;return toOf(S.cache.team,S.me.id,d.scope,d.pick);}
+  // 받는 사람이 0명 — 직접 고르기는 아직 안 고른 것, 묶음(사감·교사)은 지금 그 소속에 다른 팀원이 없는 것
+  function noTo(d){return d.scope==="직접"?"받는 사람을 골라 주세요":"받는 사람이 없습니다 — 다시 골라 주세요";}
   function cancelCompose(){if(!S.draft||S.posting)return "";
     if(S.draft.body.trim()&&!ask("쓰던 글을 버릴까요?"))return "";
-    S.draft=null;S.cmsg="";S.draftWarn="";rm(K.draft);dropCompose();renderCompose();return "";}
+    S.draft=null;S.cmsg="";S.draftWarn="";rm(K.draft);dropCompose();renderCompose();renderInbox();return "";}
   function composeFail(m){S.cmsg=m;return m;}
   // [올리기] — 첫 누름에 잠김(두 번 눌러도 한 건), 날짜·시각은 누른 순간의 한국 시간
   async function submitPost(){
@@ -577,13 +916,19 @@ function create(env){
       const m=postCheck(d.body,d.place);if(m)return composeFail(m);
       if(!env.locks)return composeFail(NO_LOCKS);
       if(!S.me||!S.sv)return composeFail(WAIT_ME);
+      // 쓰던 글이 지금 사람 것인지 한 번 더(코드 주인이 바뀐 직후 — 감사 지적)
+      if(d.sid?(d.sv!==S.sv||d.sid!==S.me.id):d.cid!==S.cid)return composeFail("다른 사감으로 쓰던 글이라 올리지 않았습니다 — 글 쓰기를 닫고 다시 열어 주세요");
+      if(!d.scope)return composeFail("받는 사람을 고르세요");
+      const to=draftTo(d);if(!to)return composeFail(NO_TEAM);
+      if(!to.length)return composeFail(noTo(d));
+      if(d.scope==="직접"&&to.length>LIM.to)return composeFail("받는 사람은 20명까지입니다");
       // 못 보낸 글 목록이 깨져 읽지 못해도 새 글은 막지 않음(나중에 못 보내면 보낼 목록에 남음)
       // [다시 쓰기]로 연 글은 못 보낸 글이 가득 차 있어도 올릴 수 있음(그 원문의 자리를 이어 씀)
       const f=readFailed2();
       if(!d.from&&f&&failedPosts(f)>=LIM.failedPosts)return composeFail("못 보낸 글이 20건입니다 — 못 보낸 글을 먼저 정리해 주세요");
       const now=env.now();
-      const x={oid:"p:"+d.id,op:"post",id:d.id,cf:S.runCf,sv:S.sv,me:S.me.id,
-        data:{id:d.id,date:kstDay(now),time:kstStamp(now).slice(11,16),place:d.place.trim(),body:d.body},at:now,tries:0};
+      const x={oid:"p:"+d.id,op:"post",id:d.id,cf:S.cid,sv:S.sv,me:S.me.id,
+        data:{id:d.id,date:kstDay(now),time:kstStamp(now).slice(11,16),place:d.place.trim(),body:d.body,scope:d.scope,to,urgent:!!d.urgent,need:!!d.need},at:now,tries:0};
       if(d.from)x.from={id:d.from.id,at:d.from.at};
       const r=await oxAdd(x);
       // 같은 번호에 다른 내용이 이미 들어 있으면(다른 창이 같은 초안을 올림) 쓰던 글을 남기고 새 번호로 — 다시 누르면 새 글로 올라감
@@ -592,7 +937,7 @@ function create(env){
       if(r!=="ok"&&r!=="dup")return composeFail("글을 저장하지 못했습니다(저장 공간) — 쓰던 글은 그대로 둡니다");
       if(S.draft===d){S.draft=null;S.draftWarn="";rm(K.draft);dropCompose();}
       refreshUI();sync();return "";
-    }finally{S.posting=false;renderCompose();}
+    }finally{S.posting=false;renderCompose();renderInbox();}
   }
 
   // ── 사용자 동작(글) ──
@@ -601,7 +946,7 @@ function create(env){
     if(!S.me||!S.sv)return WAIT_ME;
     let m="";
     if(kind==="done"){m=String(memo==null?"":memo).trim();if(m.length>LIM.memo){m=cut(m,LIM.memo);say("메모는 200자까지라 뒤를 잘랐습니다");}}
-    const r=await oxAdd({oid:`a:${id}:${kind}`,op:"ack",id,cf:S.runCf,sv:S.sv,me:S.me.id,data:{id,kind,memo:m},at:env.now(),tries:0});
+    const r=await oxAdd({oid:`a:${id}:${kind}`,op:"ack",id,cf:S.cid,sv:S.sv,me:S.me.id,data:{id,kind,memo:m},at:env.now(),tries:0});
     // 같은 글의 조치 완료를 다른 메모로 이미 넣어 둠(아직 안 보내짐) — 앞의 것을 덮지 않음
     if(r==="conflict")return "앞서 누른 조치 완료(다른 메모)가 아직 보내지는 중입니다 — 보내진 뒤 다시 누르세요";
     if(r==="fail"||r==="full")return "확인 저장 실패 — 다시 시도하거나 말로 전달하세요";
@@ -618,10 +963,35 @@ function create(env){
       if(p&&!known&&!p.att&&p.tries===0&&p.firstFail===undefined){res="ok";return box.filter(x=>x.id!==id);}
       if(box.some(x=>x.oid==="w:"+id)){res="dup";return null;}
       if(box.length>=LIM.outboxWd){res="full";return null;}
-      box.push({oid:"w:"+id,op:"withdraw",id,cf:snap.cf,sv,me:me.id,data:{id},at:env.now(),tries:0});res="ok";return box;});
+      box.push({oid:"w:"+id,op:"withdraw",id,cf:snap.cid,sv,me:me.id,data:{id},at:env.now(),tries:0});res="ok";return box;});
     if(res==="stale")return "연결이 바뀌어 삭제하지 않았습니다 — 목록을 다시 확인해 주세요";
     if(!r.ok||res==="full")return "삭제 예약 실패 — 다시 시도하거나 말로 전달하세요";
     refreshUI();sync();return "";}
+  // 받는 사람 더하기(작성자만, 판 3·"전체"가 아닌 글 — 결정 4) — 서버에 바로 보냄. 응답을 잃어도 같은 사람들로 다시 누르면 같은 요청 번호(서버에서 한 번)
+  function openAdd(id){if(!S.on)return;S.add=S.add&&S.add.id===id?null:{id,ids:[],req:"",key:"",busy:false,msg:""};refreshUI();}
+  function toggleAdd(sid){const A=S.add;if(!A||A.busy||!isStr(sid)||!SID_RE.test(sid))return;const i=A.ids.indexOf(sid);
+    if(i>=0)A.ids.splice(i,1);else A.ids=sidSort(A.ids.concat([sid]));A.msg="";refreshUI();}
+  async function addTo(){const A=S.add;if(!S.on||!A||A.busy)return "";
+    if(!S.me||!S.sv)return WAIT_ME;
+    const fail=m=>{A.msg=m;refreshUI();return m;};
+    if(!A.ids.length)return fail("더할 팀원을 고르세요");
+    const key=A.ids.join(",");if(A.key!==key||!A.req){const r=newId();if(!r)return fail("요청 번호를 만들지 못했습니다 — 앱을 다시 열어 주세요");A.req=r;A.key=key;}
+    const snap=snapNow(),me=S.me,id=A.id;
+    A.busy=true;A.msg="더하는 중…";refreshUI();
+    let j;
+    try{j=judge(await call(snap,"addto",{id,req:A.req,ids:A.ids.slice()},null,null,me.id),b=>b.gone===true||(itemOk(b.item)&&b.item.id===id));}
+    finally{A.busy=false;}
+    if(!still(snap)||S.add!==A)return "";
+    if(j.k==="auth"){onAuth();return "";}
+    // 코드 주인이 바뀜 — 더하지 않고 목록으로 새 주인을 확인(감사 지적)
+    if(j.k==="who"){S.add=null;refreshUI();sync();return j.msg;}
+    if(j.k==="ok"){if(!learnMe(j.me))return "";
+      // 그사이 지워진 글 — 아무도 더하지 않았음(감사 지적)
+      if(j.body.gone===true){cacheDrop(id);S.add=null;refreshUI();return "지워진 글이라 받는 사람을 더하지 않았습니다";}
+      if(S.cache&&S.me&&S.me.id===me.id){const it=cleanItem(j.body.item),i=S.cache.items.findIndex(x=>x.id===id);if(i>=0){S.cache.items[i]=it;saveCache();}}
+      S.add=null;say("받는 사람을 더했습니다");refreshUI();return "";}
+    if(j.k==="proto"){S.protoBad=true;S.lastErr=PROTO_MSG;return fail(PROTO_MSG);}
+    return fail(j.k==="reject"?j.msg:j.k==="net"?"보내지 못했습니다 — 연결을 확인하고 다시 누르세요":(j.busy&&j.smsg)||"보내지 못했습니다 — 잠시 뒤 다시 누르세요");}
 
   // ── 공용 파일 — 목록은 화면에만(저장하지 않음), 탭을 열 때·[새로 받기]·올린 뒤에만 받음 ──
   function fileAlive(snap,fg,F){return still(snap)&&S.fgen===fg&&S.F===F;}
@@ -632,7 +1002,7 @@ function create(env){
     const data={cat:F.cat};if(more)data.page=F.next;
     const j=judge(await call(snap,"files",data),b=>Array.isArray(b.items)&&Array.isArray(b.cats));
     if(!fileAlive(snap,fg,F)||F.load!==tok)return;
-    if(j.k==="ok"){learnMe(j.me);const list=j.body.items.slice(0,LIM.page*2).map(cleanFile).filter(Boolean);
+    if(j.k==="ok"){if(!learnMe(j.me))return;const list=j.body.items.slice(0,LIM.page*2).map(cleanFile).filter(Boolean);
       if(more){const have=new Set(F.items.map(i=>i.id));F.items=F.items.concat(list.filter(i=>!have.has(i.id)));}else F.items=list;
       F.cats=cleanCats(j.body.cats,LIM.cats);
       if(Array.isArray(j.body.oldCats)){F.old=cleanCats(j.body.oldCats,LIM.oldCats).filter(c=>F.cats.indexOf(c)<0);F.oldMore=j.body.oldMore===true||j.body.oldCats.length>LIM.oldCats;}
@@ -671,7 +1041,7 @@ function create(env){
     finally{F.busy="";}
     if(!fileAlive(snap,fg,F))return "";
     if(j.k==="auth"){onAuth();return "";}
-    if(j.k==="ok"){learnMe(j.me);const it=cleanFile(j.body.file);if(F.att===a)F.att=null;
+    if(j.k==="ok"){if(!learnMe(j.me))return "";const it=cleanFile(j.body.file);if(F.att===a)F.att=null;
       if(!F.items.some(i=>i.id===it.id)&&(!F.cat||F.cat===it.cat))F.items.unshift(it);
       say("올렸습니다 — 「"+it.name+"」");renderFiles();filesLoad(false);return "";}
     a.msg=j.k==="reject"?j.msg:(j.busy&&j.smsg)?j.smsg:"올리지 못했습니다 — 다시 누르세요";
@@ -687,7 +1057,7 @@ function create(env){
     if(j.k==="auth"){onAuth();return "";}
     const done=m=>{F.msg=m;renderFiles();return m;};
     if(j.k!=="ok")return done(j.k==="reject"?j.msg:j.k==="net"?"받지 못했습니다 — 연결을 확인하고 다시 누르세요":(j.busy&&j.smsg)||"받지 못했습니다 — 잠시 뒤 다시 누르세요");
-    learnMe(j.me);
+    if(!learnMe(j.me))return "";
     const b=j.body,nm=fileName(b.name);let bytes=null;
     if(nm.ok&&nm.name===b.name&&b.size>=1&&b.size<=LIM.file&&b.b64.length===b64Len(b.size)){try{bytes=env.b64dec(b.b64);}catch(e){bytes=null;}}
     if(!bytes||bytes.length!==b.size)return done("받은 파일이 이상합니다 — 다시 누르세요");
@@ -697,7 +1067,7 @@ function create(env){
     say("내려받기를 시작했습니다 — 「"+nm.name+"」 태블릿의 내려받기 폴더를 확인하세요");return done("");}
 
   // ── 표시 ──
-  function view(){return S.on?mergeView(S.cache,S.box,S.runCf,S.me,env.now(),S.sv):[];}
+  function view(){return S.on?mergeView(S.cache,S.box,S.cid,S.me,env.now(),S.sv):[];}
   function unreadCount(){if(!S.on||!S.me)return 0;const now=env.now();return view().filter(it=>isUnread(it,S.me,now)).length;}
 
   // ── 화면 조각(서버 글·파일 이름은 textContent로만) ──
@@ -741,91 +1111,226 @@ function create(env){
     if(S.lastOk)return `받음 ${fmtHM(S.lastOk)}`;
     return "받는 중…";
   }
-  // 창 — 탭 두 개, 글 탭은 쓰기 칸(#ho-compose, 다시 그리기 밖)과 목록(#ho-in-body), 파일 탭은 #ho-files
+  // 업무 보드(전체 화면) — 머리줄(제목·나·받은 시각·새로 받기·✕) / 거르기 줄(전체·나에게·미조치·공용 파일·찾기, 목록을 내려도 위에 남음) /
+  // 글 쪽: 쓰기 칸(#ho-compose, 쓰는 동안 목록 대신)과 팀원 판·목록(#ho-in-body), 파일 쪽: #ho-files / 떠 있는 [글 쓰기]
   function ensureInbox(){if(byId("ho-inbox"))return;
-    const tab=(k,label)=>el("button",{type:"button",class:"ho-tab",id:"ho-tab-"+k,onclick:()=>showTab(k)},[label]);
-    const ov=el("div",{class:"ov",id:"ho-inbox"},[el("div",{class:"modal"},[
-      el("div",{class:"m-head"},[el("h3",null,["📨 업무 공유"]),el("button",{type:"button",class:"x",onclick:()=>env.closeOv("ho-inbox")},["✕"])]),
-      el("div",{class:"m-body",id:"ho-scroll"},[
-        el("div",{class:"ho-tabs"},[tab("post","📝 글"),tab("file","📁 공용 파일")]),
-        el("div",{id:"ho-post-pane"},[el("div",{id:"ho-compose"}),el("div",{id:"ho-in-body"})]),
-        el("div",{id:"ho-file-pane",style:"display:none"},[el("div",{id:"ho-files"})])])])]);
-    ov.addEventListener("click",e=>{if(e.target===ov){try{env.closeOv("ho-inbox");}catch(x){}}});
+    const fb=(k,label)=>el("button",{type:"button",class:"ho-fbtn",id:"ho-f-"+k,onclick:()=>pickFilter(k)},[label]);
+    const sc=el("div",{class:"ho-main",id:"ho-scroll",onscroll:function(){paintFold();}},[
+      el("div",{class:"ho-fbar"},[fb("all","전체"),fb("me","나에게"),fb("open","미조치"),el("button",{type:"button",class:"ho-fbtn",id:"ho-tab-file",onclick:()=>showTab("file")},["📁 공용 파일"]),
+        el("button",{type:"button",class:"ho-fbtn sel",id:"ho-sel",style:"display:none",onclick:()=>pickPerson("")}),
+        el("input",{type:"search",id:"ho-q",class:"ho-q",placeholder:"🔍 찾기",autocomplete:"off",oninput:function(){S.q=String(this.value||"");renderInbox();}})]),
+      el("div",{id:"ho-post-pane"},[el("div",{id:"ho-compose"}),el("div",{id:"ho-in-body"})]),
+      el("div",{id:"ho-file-pane",style:"display:none"},[el("div",{id:"ho-files"})])]);
+    const ov=el("div",{class:"ov ho-full",id:"ho-inbox"},[el("div",{class:"ho-board",id:"ho-board"},[
+      el("div",{class:"ho-head"},[el("h3",null,["📨 업무 공유"]),el("div",{class:"ho-who",id:"ho-who"}),el("div",{class:"ho-stat",id:"ho-stat"}),
+        el("button",{type:"button",class:"ho-hbtn",id:"ho-refresh",onclick:()=>{sync();if(S.tab==="file")filesLoad(false);}},["새로 받기"]),
+        el("button",{type:"button",class:"x",onclick:()=>env.closeOv("ho-inbox")},["✕"])]),
+      el("div",{class:"ho-band",id:"ho-band"}),sc,
+      el("button",{type:"button",id:"ho-c-open",class:"ho-fab",onclick:()=>report(openCompose())},["✏️ 글 쓰기"])])]);
     env.doc.body.appendChild(ov);}
-  function paintTabs(){for(const k of ["post","file"]){const t=byId("ho-tab-"+k);if(t)t.className="ho-tab"+(S.tab===k?" on":"");}
-    const pp=byId("ho-post-pane"),fp=byId("ho-file-pane");if(pp)pp.style.display=S.tab==="post"?"":"none";if(fp)fp.style.display=S.tab==="file"?"":"none";}
+  function paintHead(){const w=byId("ho-who");if(w)w.textContent=S.me?`${S.me.name} · ${S.me.team||"소속 없음"}`:"";
+    const s=byId("ho-stat");if(s)s.textContent=statusText();
+    const b=byId("ho-band");if(b)b.textContent=S.protoBad?PROTO_MSG:"";}
+  function paintTabs(){const post=S.tab==="post",writing=post&&!!S.draft;
+    for(const k of ["all","me","open"]){const b=byId("ho-f-"+k);if(b)b.className="ho-fbtn"+(post&&!writing&&S.filter===k?" on":"");}
+    const tf=byId("ho-tab-file");if(tf)tf.className="ho-fbtn"+(post?"":" on");
+    const pp=byId("ho-post-pane"),fp=byId("ho-file-pane");if(pp)pp.style.display=post?"":"none";if(fp)fp.style.display=post?"none":"";
+    const fab=byId("ho-c-open");if(fab)fab.style.display=post&&!S.draft?"":"none";
+    const q=byId("ho-q");if(q)q.style.display=post&&!writing?"":"none";
+    paintFold();}
+  // 목록을 내려 팀원 판이 위로 사라지면 거르기 줄에 "선택: 이름 ✕"만 남김(판 자체는 목록과 함께 흘러가 화면이 흔들리지 않음)
+  function paintFold(){const sel=byId("ho-sel");if(!sel)return;const sc=byId("ho-scroll"),tm=byId("ho-team");
+    const gone=!!(sc&&tm&&Number.isFinite(tm.offsetTop)&&Number.isFinite(tm.offsetHeight)&&sc.scrollTop>tm.offsetTop+tm.offsetHeight);
+    const p=S.pick&&S.tab==="post"&&!S.draft?personName(S.pick):"";
+    sel.textContent=p?`선택: ${p} ✕`:"";sel.style.display=p&&gone?"":"none";}
   function showTab(k){S.tab=k==="file"?"file":"post";paintTabs();
     if(S.tab==="file"){renderFiles();filesLoad(false);}else{renderCompose();renderInbox();}}
-  // 쓰기 칸 — 같은 초안이면 글 칸은 그대로 두고 단추·문구만 고침(쓰는 중인 글을 다시 그리지 않음)
-  function renderCompose(){const host=byId("ho-compose");if(!host)return;const d=S.draft;
-    if(!d){if(byId("ho-c-open"))return;host.textContent="";host.className="";
-      host.appendChild(el("button",{type:"button",id:"ho-c-open",class:"btn btn-p",style:"width:100%;margin-bottom:12px",onclick:()=>report(openCompose())},["✏️ 글 쓰기"]));return;}
+  function pickFilter(k){S.tab="post";S.filter=k==="me"||k==="open"?k:"all";paintTabs();renderCompose();renderInbox();const sc=byId("ho-scroll");if(sc)sc.scrollTop=0;}
+  function pickPerson(id){S.pick=S.pick===id?"":id;renderInbox();}
+  function personName(id){if(S.me&&id===S.me.id)return S.me.name+"(나)";const t=S.cache&&S.cache.team.find(y=>y.id===id);if(t)return t.name;
+    const it=view().find(y=>y.sid===id);return it?it.name:id;}
+  // 쓰기 칸 — 같은 초안이면 글 칸·근무지 칸은 그대로 두고 받는 사람·문장·켜기·안내 줄·단추만 다시 그림(쓰는 중인 글을 다시 그리지 않음)
+  function renderCompose(){const host=byId("ho-compose");if(!host)return;const d=S.draft;paintTabs();
+    if(!d){host.textContent="";host.className="";return;}
     const ta=byId("ho-c-text");
     if(!ta||ta.getAttribute("data-id")!==d.id){host.textContent="";host.className="ho-compose";
-      host.appendChild(el("textarea",{id:"ho-c-text","data-id":d.id,maxlength:String(LIM.body),placeholder:"사감 모두에게 알릴 내용(2000자까지)",value:d.body,
-        oninput:function(){editDraft({body:this.value});}}));
+      host.appendChild(el("div",{class:"ho-ctitle"},["✏️ 글 쓰기"]));
+      host.appendChild(el("div",{id:"ho-c-to"}));
+      host.appendChild(el("div",{id:"ho-c-ph"}));
+      host.appendChild(el("textarea",{id:"ho-c-text","data-id":d.id,maxlength:String(LIM.body),placeholder:"알릴 내용(2000자까지)",value:d.body,
+        oninput:function(){S.caret=true;editDraft({body:this.value});},onfocus:function(){S.caret=true;}}));
       host.appendChild(el("input",{type:"text",id:"ho-c-place",maxlength:String(LIM.place),placeholder:"근무지(이 글에만 — 30자까지)",value:d.place,
         oninput:function(){editDraft({place:this.value});}}));
+      host.appendChild(el("div",{class:"ho-opt",id:"ho-c-opt"}));
+      host.appendChild(el("div",{class:"ho-note",id:"ho-c-note"}));
       host.appendChild(el("div",{class:"ho-cmsg",id:"ho-c-msg"}));
       host.appendChild(el("div",{class:"ho-acts"},[
-        el("button",{type:"button",id:"ho-c-send",class:"btn btn-g",style:"flex:0 0 auto;height:38px;font-size:14px;padding:0 18px",onclick:()=>{submitPost().catch(()=>{});}},["올리기"]),
+        el("button",{type:"button",id:"ho-c-send",class:"btn btn-g",style:"flex:0 0 auto;height:42px;font-size:15px;padding:0 20px",onclick:()=>{submitPost().catch(()=>{});}},["올리기"]),
         btn("취소","btn-s",()=>report(cancelCompose()),true)]));}
-    const sb=byId("ho-c-send");if(sb){sb.disabled=!!S.posting;sb.textContent=S.posting?"올리는 중…":"올리기";}
+    const to=draftTo(d),ok=!!d.scope&&!!to&&to.length>0&&(d.scope!=="직접"||to.length<=LIM.to);
+    paintComposeTo(d);paintPhrases();paintComposeOpt(d);
+    const nt=byId("ho-c-note");if(nt)nt.textContent=composeNote(d,to);
+    const sb=byId("ho-c-send");if(sb){sb.disabled=!!S.posting||!ok;sb.textContent=S.posting?"올리는 중…":ok?`${to.length}명에게 올리기`:"올리기";}
     for(const fid of ["ho-c-text","ho-c-place"]){const e=byId(fid);if(e)e.readOnly=!!S.posting;}
     paintComposeMsg();}
+  // 받는 사람 — [전체][사감][교사][직접 고르기], 기본은 아무것도 안 고름. 직접이면 지금 명단의 팀원 칩(나 빼고)
+  function paintComposeTo(d){const host=byId("ho-c-to");if(!host)return;host.textContent="";const off=!!S.posting;
+    host.appendChild(el("div",{class:"ho-sub"},["받는 사람"]));
+    host.appendChild(el("div",{class:"ho-seg"},SCOPES.map(k=>el("button",{type:"button",class:"ho-fbtn"+(d.scope===k?" on":""),id:"ho-c-s-"+k,disabled:off,
+      onclick:()=>editDraft({scope:k})},[k==="직접"?"직접 고르기":k]))));
+    if(d.scope!=="직접"||!S.cache||!S.me)return;
+    const team=S.cache.team.filter(t=>t.id!==S.me.id);
+    for(const g of ["사감","교사",""]){const ms=team.filter(t=>t.team===g);if(!ms.length)continue;
+      host.appendChild(el("div",{class:"ho-trow"},[el("div",{class:"ho-tl"},[g||"소속 없음"])].concat(ms.map(t=>el("button",{type:"button",class:"ho-pc"+(d.pick.indexOf(t.id)>=0?" on":""),
+        disabled:off,onclick:()=>editDraft({toggle:t.id})},[pcName(t.name)])))));}}
+  // 사람 칩의 이름 — 긴 이름은 이름만 줄임표로 자름(옆의 숫자는 늘 보이게)
+  function pcName(n){return el("span",{class:"nm"},[n]);}
+  // 자주 쓰는 문장 — 분류 단추 → 그 분류 문장 칩(누르면 본문에 넣음), 문장이 없으면 줄을 보이지 않음
+  function paintPhrases(){const host=byId("ho-c-ph");if(!host)return;host.textContent="";const ph=S.cache?S.cache.phrases:[];if(!ph.length)return;
+    const cats=[];for(const p of ph)if(cats.indexOf(p.cat)<0)cats.push(p.cat);if(cats.indexOf(S.phCat)<0)S.phCat="";
+    host.appendChild(el("div",{class:"ho-sub"},["자주 쓰는 문장"]));
+    host.appendChild(el("div",{class:"ho-chips",style:"margin-bottom:4px"},cats.map(c=>el("button",{type:"button",class:"ho-chip"+(S.phCat===c?" on":""),
+      onclick:()=>{S.phCat=S.phCat===c?"":c;paintPhrases();}},[c]))));
+    if(S.phCat)host.appendChild(el("div",{class:"ho-chips"},ph.filter(p=>p.cat===S.phCat).map(p=>el("button",{type:"button",class:"ho-chip old",disabled:!!S.posting,
+      onclick:()=>insertPhrase(p.text)},[p.text]))));}
+  function paintComposeOpt(d){const host=byId("ho-c-opt");if(!host)return;host.textContent="";const off=!!S.posting;
+    host.appendChild(el("button",{type:"button",class:"ho-tg urg"+(d.urgent?" on":""),id:"ho-c-urg",disabled:off,onclick:()=>editDraft({urgent:!d.urgent})},[(d.urgent?"✔ ":"")+"긴급"]));
+    host.appendChild(el("div",{class:"ho-optx"},["목록 맨 위·빨간 띠. 바로 울리지 않습니다 — 정말 급하면 전화"]));
+    host.appendChild(el("button",{type:"button",class:"ho-tg need"+(d.need?" on":""),id:"ho-c-need",disabled:off,onclick:()=>editDraft({need:!d.need})},[(d.need?"✔ ":"")+"조치 필요"]));
+    host.appendChild(el("div",{class:"ho-optx"},["조치 완료 전까지 14일이 지나도 남음"]));}
+  // 올리기 단추 바로 위 안내 — 누가 보고 몇 명에게 확인을 요청하는지
+  function composeNote(d,to){if(!d.scope)return "받는 사람을 고르세요";if(!to)return NO_TEAM;if(!to.length)return noTo(d);
+    if(d.scope==="직접"&&to.length>LIM.to)return "받는 사람은 20명까지입니다";
+    if(d.scope==="전체")return `팀원 모두(${to.length}명)가 봅니다. ${to.length}명에게 확인을 요청합니다.`;
+    const names=to.slice(0,LIM.nameShow).map(id=>teamName(id)||id).join("·")+(to.length>LIM.nameShow?` 외 ${to.length-LIM.nameShow}명`:"");
+    return `${names}${wa(names)} 나만 봅니다(시트 관리자는 열람 가능). ${to.length}명에게 확인을 요청합니다.`;}
   function paintComposeMsg(){const m=byId("ho-c-msg");if(m)m.textContent=S.cmsg||S.draftWarn||"";}
   function failLabel(e){return e.op==="post"?"글":e.op==="ack"?(e.kind==="done"?"조치 완료":"확인"):"삭제";}
-  function failRow(e){const text=e.op==="post"?cut(e.body.replace(/\s+/g," ").trim(),40):e.snip;
+  // 못 보낸 글 — 다른 연결(다른 개인 코드)의 것은 본문을 숨기고 [버리기]만(결정 12)
+  function failRow(e){const other=!ownData(e);
     const acts=[];
     // [다시 쓰기]로 고친 글이 아직 보내지는 중이면 원문은 남기되 또 다시 쓰지 않게
     const resend=e.op==="post"&&S.box.some(x=>x.op==="post"&&x.from&&x.from.id===e.id&&x.from.at===e.at);
-    if(e.op==="post"&&!resend)acts.push(btn("다시 쓰기","btn-p",()=>{report(openCompose({body:e.body,place:e.place,from:{id:e.id,at:e.at}}));const sc=byId("ho-scroll");if(sc)sc.scrollTop=0;},true));
+    if(e.op==="post"&&!resend&&!other)acts.push(btn("다시 쓰기","btn-p",()=>{report(openCompose({body:e.body,place:e.place,urgent:e.urgent,need:e.need,from:{id:e.id,at:e.at}}));
+      const sc=byId("ho-scroll");if(sc)sc.scrollTop=0;},true));
     acts.push(btn("버리기","btn-r",()=>{if(!ask(e.op==="post"?"이 글을 버릴까요? 되돌릴 수 없습니다.":"이 기록을 버릴까요?"))return;dropFailed(e.id,e.at).then(()=>refreshUI(),()=>{});},true));
-    const other=isStr(e.sv)&&e.sv&&S.sv&&(e.sv!==S.sv||(S.me&&e.sid&&e.sid!==S.me.id))?" (다른 서버·사감용이었음)":"";
-    const note=resend?" — 다시 쓴 글을 보내는 중(보내지면 지워집니다)":"";
-    return el("div",{class:"ho-fail"},[el("div",null,[`${failLabel(e)} 「${text}」 — ${e.msg}${other}${note}`]),el("div",{class:"ho-acts",style:"margin-top:6px"},acts)]);}
+    if(other)return el("div",{class:"ho-fail"},[el("div",null,[`${failLabel(e)} — 다른 개인 코드로 보내지 못한 것(내용은 숨김 — 그 코드로 돌아오면 보입니다)`]),el("div",{class:"ho-acts",style:"margin-top:6px"},acts)]);
+    const text=e.op==="post"?` 「${cut(e.body.replace(/\s+/g," ").trim(),40)}」`:"";
+    const was=isStr(e.sv)&&e.sv&&S.sv&&(e.sv!==S.sv||(S.me&&e.sid&&e.sid!==S.me.id))?" (다른 서버·사감용이었음)":"";
+    const note=resend?" — 다시 쓴 글을 보내는 중(보내지면 지워집니다)":e.chk!==undefined?" — 올라갔는지 확인하지 못했습니다(목록에서 먼저 찾아보세요)":"";
+    return el("div",{class:"ho-fail"},[el("div",null,[`${failLabel(e)}${text} — ${e.msg}${was}${note}`]),el("div",{class:"ho-acts",style:"margin-top:6px"},acts)]);}
+  // 팀원 판 — 소속별 줄(사감·교사·소속 없음) + 받은 글의 명단 밖 작성자("그 밖", 읽기 전용 — 설계 표 34). 칩 숫자 = 그 사람이 나에게 보낸 미확인 수
+  function teamBoard(all,unread){const me=S.me,team=S.cache?S.cache.team:[];
+    const chip=(id,name,cls)=>{const n=unread.filter(it=>it.sid===id).length;
+      return el("button",{type:"button",class:"ho-pc"+(S.pick===id?" on":"")+(cls||""),title:name,onclick:()=>pickPerson(id)},[pcName(name)].concat(n?[el("span",{class:"n"},[n>99?"99+":String(n)])]:[]));};
+    const rows=[];
+    for(const g of ["사감","교사",""]){const ms=team.filter(t=>t.team===g);if(!ms.length)continue;
+      rows.push(el("div",{class:"ho-trow"},[el("div",{class:"ho-tl"},[g||"소속 없음"])].concat(ms.map(t=>me&&t.id===me.id?chip(t.id,t.name+"(나)"," me"):chip(t.id,t.name)))));}
+    const out=[],seen=new Set(team.map(t=>t.id));if(me)seen.add(me.id);
+    for(const it of all)if(!it.pending&&!seen.has(it.sid)){seen.add(it.sid);out.push(chip(it.sid,it.name," ro"));}
+    if(out.length)rows.push(el("div",{class:"ho-trow"},[el("div",{class:"ho-tl"},["그 밖"])].concat(out)));
+    if(!rows.length)rows.push(el("div",{class:"ho-status"},[S.lastErr?"팀원 목록을 받지 못했습니다 — [새로 받기]를 눌러 주세요":"팀원 목록을 받는 중…"]));
+    return el("div",{class:"ho-team",id:"ho-team"},rows);}
+  // 그 사람과 주고받은 글 — 그 사람이 쓴 글(내가 볼 수 있는 것) + 내가 그 사람을 받는 사람으로 보낸 글, 내 칩은 내 글
+  function withPerson(it,p){const me=S.me;if(!me)return it.sid===p;if(p===me.id)return it.sid===me.id;return it.sid===p||(it.sid===me.id&&rcpts(it).indexOf(p)>=0);}
+  function matchQ(it,q){return [it.body,it.name,it.place].some(s=>s.toLowerCase().indexOf(q)>=0);}
   function renderInbox(){const body=byId("ho-in-body");if(!body)return;const sc=byId("ho-scroll");const top=sc?sc.scrollTop:0;body.textContent="";
-    body.appendChild(el("div",{class:"ho-bar"},[el("div",{class:"ho-status"},[statusText()]),btn("새로 받기","btn-s",()=>{sync();},true)]));
-    body.appendChild(el("label",{class:"ho-filter"},[el("input",{type:"checkbox",checked:S.onlyUnread,style:"width:20px;height:20px;margin:0",
-      onchange:function(){S.onlyUnread=!!this.checked;renderInbox();}}),"확인 안 한 것만"]));
+    paintHead();
+    // 거르기 단추의 숫자는 글 쓰기 중에도 같은 미확인·미조치로 새로 씀(인증이 풀리면 바로 사라지게 — 감사 지적)
+    const now=env.now(),all=view(),me=S.me;
+    const unread=all.filter(it=>isUnread(it,me,now)),open=all.filter(it=>!it.pending&&isOpen(it));
+    const fm=byId("ho-f-me");if(fm)fm.textContent=unread.length?`나에게 ${unread.length}`:"나에게";
+    const fo=byId("ho-f-open");if(fo)fo.textContent=open.length?`미조치 ${open.length}`:"미조치";
+    if(S.draft){body.style.display="none";paintTabs();return;}
+    body.style.display="";
     if(!env.locks)body.appendChild(el("div",{class:"ho-box warn"},[NO_LOCKS2]));
     const st=stuckItems();
     if(st.length)body.appendChild(el("div",{class:"ho-box bad"},[el("div",{style:"font-weight:800"},[`다른 서버·다른 사감용이라 보내지 않은 것 ${st.length}건 — 못 보낸 글이 가득 차 옮기지 못했습니다(못 보낸 글을 정리하면 옮겨집니다)`])]
-      .concat(st.map(x=>el("div",{class:"ho-fail"},[el("div",{style:"white-space:pre-wrap"},[`${x.op==="post"?"글":x.op==="ack"?"확인":"삭제"} 「${x.op==="post"?x.data.body:x.id}」`]),
+      // 다른 사람 것일 수 있어 내용은 보이지 않음(못 보낸 글로 옮겨지면 그 사람에게만 보임 — 결정 12)
+      .concat(st.map(x=>el("div",{class:"ho-fail"},[el("div",null,[`${x.op==="post"?"글":x.op==="ack"?"확인":"삭제"}(내용은 숨김)`]),
         el("div",{class:"ho-acts",style:"margin-top:6px"},[btn("버리기","btn-r",()=>report(dropStuck(x.oid)),true)])])))));
-    const f2=(readFailed2()||[]).filter(validFail);
-    if(f2.length)body.appendChild(el("div",{class:"ho-box bad"},[el("div",{style:"font-weight:800"},[`보내지 못한 것 ${f2.length}건 — 다시 쓰거나 버려 주세요`])]
-      .concat(f2.slice().reverse().map(failRow))));
+    // 옛 판에서 아직 옮기지 못한 글 수는 남았을 때만 한 줄(결정 14 — 내용은 옮긴 뒤 그 사람에게만)
+    const f2=(readFailed2()||[]).filter(validFail),lv=leftV2();
+    if(f2.length||lv)body.appendChild(el("div",{class:"ho-box bad"},[el("div",{style:"font-weight:800"},[`보내지 못한 것 ${f2.length}건 — 다시 쓰거나 버려 주세요`])]
+      .concat(lv?[el("div",null,[`옛 판 글 ${lv}건이 더 있습니다 — 하나를 버리면 옮깁니다`])]:[],f2.slice().reverse().map(failRow))));
     const fl=readFailed()||[];
+    // 옛 기록의 확인·삭제 조각(남의 글 앞 40자)은 지우기에 실패했어도 그리지 않음(설계 표 26, 감사 지적)
     if(fl.length)body.appendChild(el("div",{class:"ho-box bad"},[el("div",{style:"font-weight:800;margin-bottom:4px"},[`예전에 보내지 못한 것 ${fl.length}건 — 말로 전달하세요`])]
-      .concat(fl.slice().reverse().map(f=>el("div",null,[`${failLabel(f)} 「${f.snip}」: ${f.msg}`])))
+      .concat(fl.slice().reverse().map(f=>el("div",null,[`${failLabel(f)}${f.op==="post"&&f.snip?` 「${f.snip}」`:""}: ${f.msg}`])))
       .concat([el("div",{class:"ho-acts"},[btn("지우기","btn-s",()=>{clearFailed();refreshUI();},true)])])));
-    const now=env.now(),all=view();
-    // 내 "보내는 중" 글은 거르기와 상관없이 맨 위(나중에 넣은 것이 위), 나머지는 최신 먼저
+    body.appendChild(teamBoard(all,unread));
+    // 거르기(전체·나에게·미조치) → 사람 → 찾기. 내 "보내는 중" 글은 거르기와 상관없이 맨 위(나중에 넣은 것이 위),
+    // 그다음 내가 아직 확인 안 한 긴급 글, 나머지는 최신 먼저
+    const q=S.q.trim().toLowerCase();
     const pend=all.filter(it=>it.pending).sort((a,b)=>b.seq-a.seq);
-    let rest=all.filter(it=>!it.pending).map(it=>({it,u:isUnread(it,S.me,now)}));
-    if(S.onlyUnread)rest=rest.filter(x=>x.u);
+    let rest=S.filter==="me"?unread:S.filter==="open"?open:all.filter(it=>!it.pending);
+    if(S.pick)rest=rest.filter(it=>withPerson(it,S.pick));
+    if(q)rest=rest.filter(it=>matchQ(it,q));
+    const un=new Set(unread.map(it=>it.id)),hot=rest.filter(it=>it.urgent&&un.has(it.id));
+    rest=hot.concat(rest.filter(it=>!(it.urgent&&un.has(it.id))));
     for(const it of pend)body.appendChild(card(it,false));
-    if(!rest.length&&!pend.length)body.appendChild(el("div",{class:"ho-empty"},[S.onlyUnread?"확인 안 한 글이 없습니다.":"최근 14일 글이 없습니다."]));
-    for(const x of rest)body.appendChild(card(x.it,x.u));
-    if(sc)sc.scrollTop=top;}
-  function card(it,unread){const me=S.me;const mine=!!me&&it.sid===me.id;
-    const meta=[it.place,it.name,it.date?`${it.date.slice(5)} ${it.time}`:fmtStamp(it.at)].filter(Boolean).join(" · ")+(it.pending?" · 보내는 중":"");
-    const kids=[el("div",{class:"ho-meta"},[meta]),el("div",{class:"ho-body"},[it.body])];
-    const acks=it.acks.filter(a=>a.kind==="ack").map(a=>a.name);
-    if(acks.length)kids.push(el("div",{class:"ho-acks"},["확인: "+acks.join(", ")]));
-    for(const a of it.acks)if(a.kind==="done")kids.push(el("div",{class:"ho-acks"},[`조치 완료: ${a.name} ${fmtStamp(a.at)}`+(a.memo?` (${a.memo})`:"")]));
+    if(S.filter==="open"&&S.cache&&S.cache.openMore)body.appendChild(el("div",{class:"ho-box warn"},["미조치 글이 더 있습니다 — 운영자에게 알려 주세요"]));
+    if(!rest.length&&!pend.length)body.appendChild(el("div",{class:"ho-empty"},[q||S.pick?"맞는 글이 없습니다.":S.filter==="me"?"나에게 온 확인 안 한 글이 없습니다.":
+      S.filter==="open"?"미조치 글이 없습니다.":"최근 14일 글이 없습니다."]));
+    for(const it of rest)body.appendChild(card(it,un.has(it.id)));
+    if(sc)sc.scrollTop=top;paintTabs();}
+  function whenOf(it){return it.date?`${it.date.slice(5)} ${it.time}`:fmtStamp(it.at);}
+  // 이름 — 그 글의 받는 사람 이름(서버가 중지된 팀원 이름도 줌) → 지금 명단 → ID
+  function namesOf(ids,max,to){const n=ids.map(id=>{const t=(to||[]).find(y=>y.id===id);return (t&&t.name)||teamName(id)||id;});return n.slice(0,max).join("·")+(n.length>max?` 외 ${n.length-max}명`:"");}
+  // 받는 곳 — 전체 / 사감·교사 n명 / 이름들(옛 글은 모두)
+  function target(it){if(it.v!==3)return "모두(옛 글)";if(it.bad)return "나만(범위 확인 필요)";
+    const n=it.to.length;if(it.scope==="전체")return `전체 ${n}명`;
+    const names=it.to.map(t=>t.name||t.id);
+    if(it.scope==="직접")return names.slice(0,3).join("·")+(n>3?` 외 ${n-3}명`:"");
+    return `${it.scope} ${n}명`;}
+  // 확인 현황 — 판 3: "확인 a/n · 대기 w · 중지 s"(받는 사람 중 지금 "사용"이 아닌 사람은 중지), 옛 글: "확인: 이름들"
+  function ackLine(it){if(it.v!==3)return it.acks.length?"확인: "+it.acks.map(a=>a.name).join(", "):"";if(it.bad)return "";
+    const did=new Set(it.acks.map(a=>a.sid));let a=0,w=0,s=0;for(const t of it.to){if(did.has(t.id))a++;else if(t.on)w++;else s++;}
+    return [`확인 ${a}/${it.to.length}`].concat(w?[`대기 ${w}`]:[],s?[`중지 ${s}`]:[]).join(" · ");}
+  function card(it,unread){const me=S.me,mine=!!me&&it.sid===me.id,v3=it.v===3&&!it.bad,openC=S.exp.has(it.id),rc=rcpts(it);
+    const tags=[];
+    if(it.urgent)tags.push(el("span",{class:"ho-tag urg"},["긴급"]));
+    if(v3&&it.need&&!it.done)tags.push(el("span",{class:"ho-tag need"},["조치 필요"]));
+    if(it.done)tags.push(el("span",{class:"ho-tag done"},[it.done.pending?"조치 완료 보내는 중":"조치 완료"]));
+    if(it.pending)tags.push(el("span",{class:"ho-tag"},["보내는 중"]));
+    const main=[el("div",{class:"ho-tags"},tags),el("div",{class:"ho-from"},[`${it.name} → ${target(it)} `,el("span",null,["· "+whenOf(it)])]),
+      el("div",{class:"ho-body"+(openC?"":" clip")},[it.body])];
+    const al=ackLine(it);if(al)main.push(el("div",{class:"ho-acks"},[al]));
+    if(it.done&&!openC)main.push(el("div",{class:"ho-acks"},[`조치 완료: ${it.done.name} ${fmtStamp(it.done.at)}`]));
+    const kids=[el("div",{class:"ho-cmain",onclick:()=>{if(S.exp.has(it.id))S.exp.delete(it.id);else S.exp.add(it.id);renderInbox();}},main)];
+    if(openC)kids.push(detail(it));
     const acts=[];
-    if(me&&!mine&&!it.acks.some(a=>a.sid===me.id))acts.push(btn("확인했어요","btn-p",()=>report(ack(it.id,"ack")),true));
-    if(me&&!it.pending&&!it.acks.some(a=>a.sid===me.id&&a.kind==="done"))acts.push(btn("조치 완료","btn-g",()=>{
+    const acked=!!me&&it.acks.some(a=>a.sid===me.id);
+    if(me&&!mine&&!it.pending&&!acked&&(v3?rc.indexOf(me.id)>=0:it.v===2))acts.push(btn("확인했어요","btn-p",()=>report(ack(it.id,"ack")),true));
+    if(me&&v3&&it.need&&!it.done&&!it.pending&&(mine||rc.indexOf(me.id)>=0))acts.push(btn("조치 완료","btn-g",()=>{
       const m=env.prompt("조치 내용을 적어 주세요(선택 — 비워 두어도 됩니다, 200자까지)","");if(m==null)return;report(ack(it.id,"done",String(m)));},true));
-    if(mine&&!it.pending)acts.push(btn("삭제","btn-r",()=>{if(!ask("이 글을 사감 모두에게서 지울까요? 시트에는 기록이 남습니다."))return;report(withdraw(it.id));},true));
+    if(mine&&v3&&it.scope!=="전체"&&!it.pending&&openC)acts.push(btn(S.add&&S.add.id===it.id?"더하기 닫기":"받는 사람 더하기","btn-s",()=>openAdd(it.id),true));
+    if(mine&&!it.pending)acts.push(btn("삭제","btn-r",()=>{if(!ask("이 글을 모두에게서 지울까요? 시트에는 기록이 남습니다."))return;report(withdraw(it.id));},true));
     if(acts.length)kids.push(el("div",{class:"ho-acts"},acts));
-    return el("div",{class:"ho-card"+(unread?" unread":"")+(it.pending?" pend":"")},kids);}
+    if(S.add&&S.add.id===it.id&&openC&&mine)kids.push(addPanel(it));
+    return el("div",{class:"ho-card"+(unread?" unread":"")+(it.pending?" pend":"")+(it.urgent?" urg":"")},kids);}
+  // 펼친 카드 — 근무지·받는 사람마다 확인/대기/중지·조치 완료(누가·언제·메모)·더함 기록
+  function detail(it){const rows=[];
+    if(it.place)rows.push(el("div",null,["근무지: "+it.place]));
+    if(it.v===3&&!it.bad){const by=new Map(it.acks.map(a=>[a.sid,a]));
+      for(const t of it.to){const a=by.get(t.id);rows.push(el("div",null,[`${t.name||t.id} — ${a?"확인 "+fmtStamp(a.at)+(a.pending?"(보내는 중)":""):t.on?"대기":"중지"}`]));}
+      for(const a of it.adds)rows.push(el("div",null,[`${fmtStamp(a.at)} 더함: ${namesOf(a.ids,LIM.to,it.to)}`]));}
+    else for(const a of it.acks)rows.push(el("div",null,[`${a.name} — 확인 ${fmtStamp(a.at)}`]));
+    if(it.done)rows.push(el("div",null,[`조치 완료: ${it.done.name} ${fmtStamp(it.done.at)}`+(it.done.memo?` (${it.done.memo})`:"")+(it.done.pending?" — 보내는 중":"")]));
+    return el("div",{class:"ho-det"},rows);}
+  // 받는 사람 더하기 — 지금 명단의 팀원 중 나·이미 받는 사람을 뺀 칩에서 고름
+  function addPanel(it){const A=S.add,have=new Set(rcpts(it)),off=!!A.busy;
+    const team=(S.cache?S.cache.team:[]).filter(t=>t.id!==S.me.id&&!have.has(t.id));
+    const kids=[el("div",{class:"ho-sub"},["더할 팀원"])];
+    if(!team.length)kids.push(el("div",{class:"ho-status"},["더할 수 있는 팀원이 없습니다"]));
+    else kids.push(el("div",{class:"ho-trow"},team.map(t=>el("button",{type:"button",class:"ho-pc"+(A.ids.indexOf(t.id)>=0?" on":""),disabled:off,onclick:()=>toggleAdd(t.id)},[pcName(t.name)]))));
+    kids.push(el("div",{class:"ho-cmsg"},[A.msg||""]));
+    kids.push(el("div",{class:"ho-acts"},[btn(A.busy?"더하는 중…":A.ids.length?`${A.ids.length}명 더하기`:"더하기","btn-g",()=>report(addTo()),true,off||!A.ids.length)]));
+    return el("div",{class:"ho-up",style:"margin-top:10px"},kids);}
   // 공용 파일 탭
   function renderFiles(){const host=byId("ho-files");if(!host||S.tab!=="file"||!S.on)return;const F=S.F,busy=!!F.busy;host.textContent="";
-    host.appendChild(el("div",{class:"ho-bar"},[el("div",{class:"ho-status"},[F.msg||(F.loaded?`파일 ${F.items.length}개${F.next?" 이상":""}`:"")]),
-      btn("새로 받기","btn-s",()=>{filesLoad(false);},true)]));
+    // 파일 목록 다시 받기는 머리줄 [새로 받기]가 함(파일 탭이면 파일도)
+    host.appendChild(el("div",{class:"ho-bar"},[el("div",{class:"ho-status"},[F.msg||(F.loaded?`파일 ${F.items.length}개${F.next?" 이상":""}`:"")])]));
     const chip=(c,old)=>el("button",{type:"button",class:"ho-chip"+(F.cat===c?" on":"")+(old?" old":""),onclick:()=>pickCat(c)},[c||"전체"]);
     host.appendChild(el("div",{class:"ho-chips"},[chip("",false)].concat(F.cats.map(c=>chip(c,false)),F.old.map(c=>chip(c,true)))));
     if(F.oldMore)host.appendChild(el("div",{class:"hint",style:"margin:-4px 0 10px"},["옛 분류가 더 있습니다 — 나머지는 \"전체\"에서 찾으세요"]));
@@ -850,13 +1355,18 @@ function create(env){
     return el("div",{class:"ho-up"},[sel,inp,pick,el("div",{class:"hint",style:"margin-top:8px"},[info]),el("div",{class:"ho-cmsg"},[a.msg||""]),
       el("div",{class:"ho-acts"},[btn(F.busy==="put"?"올리는 중…":"올리기","btn-g",()=>report(doUpload()),true,busy||!a.b64||!a.cat),
         btn("취소","btn-s",()=>report(cancelUpload()),true,F.busy==="put")])]);}
-  function resumeDraft(){if(S.draft||!env.locks||!readDraft())return;const gen=S.gen;
-    takeCompose().then(g=>{if(g!=="ok")return;if(!S.on||S.gen!==gen||S.draft){if(!S.draft)dropCompose();return;}S.draft=readDraft();if(!S.draft){dropCompose();return;}renderCompose();},()=>{});}
+  // 창을 열 때 쓰던 글(지금 사람 것만 — 같은 사람이 새 연결로 돌아왔으면 지금 연결로 옮김)을 이어 엶 — 다른 사람의 초안은 [글 쓰기]를 누를 때 버릴지 물음
+  // 저장하지 못한 채 넘어갔던 이 사람의 초안(held)도 이어 엶(저장 칸이 비었거나 이 사람 것일 때 — 감사 지적)
+  function resumeDraft(){const d0=readDraft(),mineH=()=>!!S.held&&ownData(S.held);if(S.draft||!env.locks||!(mineH()&&(!d0||ownData(d0)))&&!(d0&&ownData(d0)))return;const gen=S.gen;
+    takeCompose().then(g=>{if(g!=="ok")return;if(!S.on||S.gen!==gen||S.draft){if(!S.draft)dropCompose();return;}
+      const d1=readDraft();let d=null,h=false;if(mineH()&&(!d1||ownData(d1))){d=S.held;S.held=null;h=true;}else if(d1&&ownData(d1))d=d1;
+      if(!d){dropCompose();return;}d.cid=S.cid;S.draft=d;if(h)saveDraft();renderCompose();renderInbox();},()=>{});}
   function open(){if(!S.on||!env.doc)return;ensureStyle();ensureInbox();resumeDraft();
     paintTabs();renderCompose();renderInbox();if(S.tab==="file"){renderFiles();filesLoad(false);}env.showOv("ho-inbox");sync();}
 
   // ── 첫 받기 뒤 한 번만 뜨는 알림 ──
-  function schedulePopup(){if(S.popupShown)return;S.popupShown=true;if(env.doc&&unreadCount()>0)later(tryPopup,LIM.popupDelay);}
+  // 연결 번호·켜기 세대마다 한 번(코드를 바꾸거나 다시 켜면 새로 — 설계 표 35)
+  function schedulePopup(){const key=S.cid+":"+S.gen;if(S.popKey===key)return;S.popKey=key;if(env.doc&&unreadCount()>0)later(tryPopup,LIM.popupDelay);}
   function tryPopup(){if(!S.on||!env.doc)return;
     if(isShown("ov-todonotify")){if(S.popTries++<LIM.popTries)later(tryPopup,LIM.popupDelay);return;}
     const n=unreadCount();if(isShown("ho-inbox")||!n)return;ensurePop(n);env.showOv("ho-pop");}
@@ -903,12 +1413,12 @@ function create(env){
   const api={version:2,start:safe(start),renderSettings:safe(renderSettings),open:safe(open),sync:safeP(sync),freeSpace:safe(freeSpace,false)};
   if(env.test)api._t={S,unreadCount,view,saveCfg,setEnabled,clearSettings,testConnection,runTest,setMsg,ack,withdraw,readOutbox,readFailed,readFailed2,
     stuckItems,dropStuck,statusText,peekOutbox,loadBox,openCompose,editDraft,cancelCompose,submitPost,readDraft,dropFailed,filesLoad,pickCat,startUpload,cancelUpload,setUpCat,setUpFile,doUpload,doDownload,
-    showTab,renderInbox,renderFiles};
+    showTab,renderInbox,renderFiles,pickFilter,pickPerson,insertPhrase,draftTo,openAdd,toggleAdd,addTo,composeNote};
   return api;
 }
 
-const pure={okMs,isStr,isObj,parseJson,cut,normCode,validUrl,validCode,fnv,cfOf,parseCfg,ready,kstStamp,kstDay,validDate,dayAdd,stampMs,meOk,postCheck,fileName,cleanFile,cleanCats,fmtSize,
-  judge,cleanAck,cleanItem,cleanList,bindOf,mergeView,isUnread,validOx,validFail};
+const pure={okMs,isStr,isObj,parseJson,cut,normCode,validUrl,validCode,parseCfg,ready,kstStamp,kstDay,validDate,dayAdd,stampMs,meOk,postCheck,fileName,cleanFile,cleanCats,fmtSize,
+  judge,cleanAck,cleanDone,cleanItem,itemOk,cleanList,keepList,isOpen,cleanTeam,cleanPhrases,rcpts,toOf,sidSort,wa,bindOf,mergeView,isUnread,validOx,validOx2,validFail};
 if(typeof module!=="undefined"&&module.exports)module.exports={create,pure,LIM,K,EXTS,browserEnv};
 else if(root){try{root.Handover=create(browserEnv(root));}catch(e){}}
 })(typeof window!=="undefined"?window:null);
