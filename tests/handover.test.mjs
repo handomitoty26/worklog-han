@@ -2756,12 +2756,13 @@ test("코드 검사 — HTML을 넣는 길이 없음, '인계'라는 말이 없�
   assert.deepEqual([...new Set([...html.matchAll(/Handover\.(\w+)/g)].map(m => m[1]))].sort(), ["freeSpace", "renderSettings", "start", "version"]);
   assert.equal(/Handover\.version===2/.test(html), true);
   assert.equal(/Handover\.version===1/.test(html), false);
-  assert.ok(html.includes("handover.js?v=3"));
-  assert.equal(html.includes("handover.js?v=2"), false);
+  // handover.js 참조는 따옴표·경로 모양과 상관없이 모두 뽑아 ?v=4 한 건만(옛 판이 남거나 두 번 실리면 실패)
+  const hoRefs = t => [...t.matchAll(/handover\.js[^"'`\s>]*/g)].map(m => m[0]);
+  assert.deepEqual(hoRefs(html), ["handover.js?v=4"]);
   assert.equal(html.includes("ho-share"), false);
   const sw = readFileSync(new URL("../service-worker.js", import.meta.url), "utf8");
-  assert.ok(sw.includes("'./handover.js?v=3'"));
-  assert.equal(/handover\.js\?v=[12]/.test(sw), false);
+  assert.ok(sw.includes("'./handover.js?v=4'"));
+  assert.deepEqual(hoRefs(sw), ["handover.js?v=4"]);
 });
 
 test("근무일지 추가(index.html) — 저장이 실패하면 기록을 빼고 입력·패널을 그대로, 성공하면 지금처럼 비우고 '추가됨'", () => {
@@ -3163,10 +3164,11 @@ test("업무 보드 — 거르기(전체·나에게·미조치)·사람 칩(명�
   assert.deepEqual(["ho-f-all", "ho-f-me", "ho-f-open"].map(doc.text), ["전체", "나에게 4", "미조치 1"]);
   // 팀원 판 — 소속별 줄, 명단 밖 작성자는 "그 밖"(읽기 전용), 칩 숫자 = 그 사람이 나에게 보낸 확인 안 한 글
   const team = doc.getElementById("ho-team");
-  assert.deepEqual(doc.byClass(team, "ho-trow").map(r => r.kids.map(k => k.textContent)), [["사감", "김사감(나)", "이사감2"], ["교사", "박교사1"], ["그 밖", "최사감1"]]);
-  assert.deepEqual(doc.byClass(team, "ho-pc").map(c => c.className), ["ho-pc me", "ho-pc", "ho-pc", "ho-pc ro"]);
+  // 줄 순서는 교사 → 사감 → 그 밖(12-05 사용자 요청 — 교사 줄이 위)
+  assert.deepEqual(doc.byClass(team, "ho-trow").map(r => r.kids.map(k => k.textContent)), [["교사", "박교사1"], ["사감", "김사감(나)", "이사감2"], ["그 밖", "최사감1"]]);
+  assert.deepEqual(doc.byClass(team, "ho-pc").map(c => c.className), ["ho-pc", "ho-pc me", "ho-pc", "ho-pc ro"]);
   // 이름과 숫자는 따로 — 긴 이름은 이름만 줄임표로 잘리고 숫자는 늘 보임
-  assert.deepEqual(doc.byClass(team, "ho-pc").map(c => c.kids.map(k => k.className)), [["nm"], ["nm", "n"], ["nm", "n"], ["nm", "n"]]);
+  assert.deepEqual(doc.byClass(team, "ho-pc").map(c => c.kids.map(k => k.className)), [["nm", "n"], ["nm"], ["nm", "n"], ["nm", "n"]]);
   // 카드 — 확인 안 한 긴급 글이 맨 위, 나머지는 최신 먼저
   assert.deepEqual(bodies(), ["급한 글", "내 글", "교사 글 순찰", "이사감 사감 글", "최사감 공지"]);
   assert.equal(cardOf("급한 글").className, "ho-card unread urg");
@@ -3226,6 +3228,26 @@ test("업무 보드 — 거르기(전체·나에게·미조치)·사람 칩(명�
   assert.equal(doc.text("ho-f-open"), "미조치");
   assert.match(cardOf("이사감 사감 글").textContent, /조치 완료: 김사감/);
   assert.equal(ackRows(s).filter(r => r[3] === "조치 완료" && r[1] === s.staff[0].id).map(r => r[5]).join(), "현장 확인함");
+});
+
+test("팀원 줄 순서 — 팀원 판과 글 쓰기의 직접 고르기 모두 교사 → 사감 → 소속 없음, 팀원 판의 그 밖(명단 밖 작성자)은 맨 아래(12-05 사용자 요청)", async () => {
+  const s = boot(["김사감", "이사감", ["박교사", "교사"], ["정교사", "교사"], ["무소속", ""], "최사감"]);
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  // 최사감은 글을 쓴 뒤 중지 — 명단 밖 작성자 "그 밖" 줄이 소속 없음 줄 아래에 나오는지
+  const D = makeClient(s);
+  await D.connect(s.staff[5].code);
+  await D.post("최사감 공지");
+  setSt(s, 5, "중지");
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  const rows = el => doc.byClass(el, "ho-trow").map(r => r.kids.map(k => k.textContent));
+  assert.deepEqual(rows(doc.getElementById("ho-team")), [["교사", "박교사", "정교사"], ["사감", "김사감(나)", "이사감"], ["소속 없음", "무소속"], ["그 밖", "최사감1"]]);
+  doc.getElementById("ho-c-open").click();
+  await A.flush();
+  doc.getElementById("ho-c-s-직접").click();
+  assert.deepEqual(rows(doc.getElementById("ho-c-to")), [["교사", "박교사", "정교사"], ["사감", "이사감"], ["소속 없음", "무소속"]]);
 });
 
 test("받는 사람 더하기 — 내 판 3 글(전체 아님)을 펼쳐야 단추, 같은 사람이면 같은 요청 번호(응답을 잃어도 서버에 한 번), 서버 거절은 패널에, 더할 사람이 없으면 알림", async () => {

@@ -1180,7 +1180,7 @@ function create(env){
       onclick:()=>editDraft({scope:k})},[k==="직접"?"직접 고르기":k]))));
     if(d.scope!=="직접"||!S.cache||!S.me)return;
     const team=S.cache.team.filter(t=>t.id!==S.me.id);
-    for(const g of ["사감","교사",""]){const ms=team.filter(t=>t.team===g);if(!ms.length)continue;
+    for(const g of ["교사","사감",""]){const ms=team.filter(t=>t.team===g);if(!ms.length)continue;
       host.appendChild(el("div",{class:"ho-trow"},[el("div",{class:"ho-tl"},[g||"소속 없음"])].concat(ms.map(t=>el("button",{type:"button",class:"ho-pc"+(d.pick.indexOf(t.id)>=0?" on":""),
         disabled:off,onclick:()=>editDraft({toggle:t.id})},[pcName(t.name)])))));}}
   // 사람 칩의 이름 — 긴 이름은 이름만 줄임표로 자름(옆의 숫자는 늘 보이게)
@@ -1219,12 +1219,12 @@ function create(env){
     const was=isStr(e.sv)&&e.sv&&S.sv&&(e.sv!==S.sv||(S.me&&e.sid&&e.sid!==S.me.id))?" (다른 서버·사감용이었음)":"";
     const note=resend?" — 다시 쓴 글을 보내는 중(보내지면 지워집니다)":e.chk!==undefined?" — 올라갔는지 확인하지 못했습니다(목록에서 먼저 찾아보세요)":"";
     return el("div",{class:"ho-fail"},[el("div",null,[`${failLabel(e)}${text} — ${e.msg}${was}${note}`]),el("div",{class:"ho-acts",style:"margin-top:6px"},acts)]);}
-  // 팀원 판 — 소속별 줄(사감·교사·소속 없음) + 받은 글의 명단 밖 작성자("그 밖", 읽기 전용 — 설계 표 34). 칩 숫자 = 그 사람이 나에게 보낸 미확인 수
+  // 팀원 판 — 소속별 줄(교사·사감·소속 없음 — 교사 줄이 위, 12-05 사용자 요청) + 받은 글의 명단 밖 작성자("그 밖", 읽기 전용 — 설계 표 34). 칩 숫자 = 그 사람이 나에게 보낸 미확인 수
   function teamBoard(all,unread){const me=S.me,team=S.cache?S.cache.team:[];
     const chip=(id,name,cls)=>{const n=unread.filter(it=>it.sid===id).length;
       return el("button",{type:"button",class:"ho-pc"+(S.pick===id?" on":"")+(cls||""),title:name,onclick:()=>pickPerson(id)},[pcName(name)].concat(n?[el("span",{class:"n"},[n>99?"99+":String(n)])]:[]));};
     const rows=[];
-    for(const g of ["사감","교사",""]){const ms=team.filter(t=>t.team===g);if(!ms.length)continue;
+    for(const g of ["교사","사감",""]){const ms=team.filter(t=>t.team===g);if(!ms.length)continue;
       rows.push(el("div",{class:"ho-trow"},[el("div",{class:"ho-tl"},[g||"소속 없음"])].concat(ms.map(t=>me&&t.id===me.id?chip(t.id,t.name+"(나)"," me"):chip(t.id,t.name)))));}
     const out=[],seen=new Set(team.map(t=>t.id));if(me)seen.add(me.id);
     for(const it of all)if(!it.pending&&!seen.has(it.sid)){seen.add(it.sid);out.push(chip(it.sid,it.name," ro"));}
