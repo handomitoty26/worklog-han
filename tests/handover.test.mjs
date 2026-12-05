@@ -7,7 +7,9 @@ import { createHash } from "node:crypto";
 import { boot, NOW, DAY, stamp } from "./gas-fake.mjs";
 
 const require = createRequire(import.meta.url);
-const H = require("../handover.js");
+// 이번 판 업무 공유 스크립트 — 서비스 워커 RELEASE.script의 파일(새 파일 이름으로 바꾸면 동작 시험·코드 검사도 그 파일로)
+const HO_FILE = new URL(/script:\s*\['([^']+)'/.exec(readFileSync(new URL("../service-worker.js", import.meta.url), "utf8"))[1], "https://h.test/").pathname.split("/").pop();
+const H = require("../" + HO_FILE);
 const { pure: P, LIM, K } = H;
 
 const URL1 = "https://script.google.com/macros/s/AKfycbTEST1234567890/exec";
@@ -2743,7 +2745,7 @@ test("브라우저 환경 — 저장소·알림·잠금·번호·지문·base64�
 });
 
 test("코드 검사 — HTML을 넣는 길이 없음, '인계'라는 말이 없음, index.html은 일지 공유 호출이 없고 저장 공간 비우기는 남음", () => {
-  const src = readFileSync(new URL("../handover.js", import.meta.url), "utf8");
+  const src = readFileSync(new URL("../" + HO_FILE, import.meta.url), "utf8");
   for (const sink of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment", "srcdoc"]) {
     assert.equal(src.includes(sink), false, "HTML로 넣는 곳: " + sink);
   }
@@ -2756,13 +2758,11 @@ test("코드 검사 — HTML을 넣는 길이 없음, '인계'라는 말이 없�
   assert.deepEqual([...new Set([...html.matchAll(/Handover\.(\w+)/g)].map(m => m[1]))].sort(), ["freeSpace", "renderSettings", "start", "version"]);
   assert.equal(/Handover\.version===2/.test(html), true);
   assert.equal(/Handover\.version===1/.test(html), false);
-  // handover.js 참조는 따옴표·경로 모양과 상관없이 모두 뽑아 ?v=4 한 건만(옛 판이 남거나 두 번 실리면 실패)
-  const hoRefs = t => [...t.matchAll(/handover\.js[^"'`\s>]*/g)].map(m => m[0]);
-  assert.deepEqual(hoRefs(html), ["handover.js?v=4"]);
+  // 업무 공유 스크립트 참조는 따옴표·경로 모양과 상관없이 모두 뽑아 한 건만(옛 판이 남거나 두 번 실리면 실패) — 판 번호·서비스 워커 필수 묶음과의 짝은
+  // tests/service-worker.test.mjs가 실제 <script> 요소와 RELEASE로 대조한다(WORKLOG-SW-ATOMIC)
+  const hoRefs = t => [...t.matchAll(/handover[^"'`\s>/]*\.js[^"'`\s>]*/g)].map(m => m[0]);
+  assert.equal(hoRefs(html).length, 1, hoRefs(html).join());
   assert.equal(html.includes("ho-share"), false);
-  const sw = readFileSync(new URL("../service-worker.js", import.meta.url), "utf8");
-  assert.ok(sw.includes("'./handover.js?v=4'"));
-  assert.deepEqual(hoRefs(sw), ["handover.js?v=4"]);
 });
 
 test("근무일지 추가(index.html) — 저장이 실패하면 기록을 빼고 입력·패널을 그대로, 성공하면 지금처럼 비우고 '추가됨'", () => {

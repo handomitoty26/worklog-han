@@ -390,10 +390,14 @@
 </style>
 
     <script>
+      // 서비스 워커 — 새 판은 설치 뒤 기다리고, 앱을 켤 때(화면을 읽자마자) 준비돼 있으면 새 워커에 알린다(이 앱 창이 하나뿐일 때만 켜짐).
+      // 켜져도 지금 화면은 다시 열지 않는다 — 새 화면은 다음 실행부터(입력 중 다시 열기·할 일 알림·자동 백업이 두 번 도는 일을 막음,
+      // WORKLOG-SW-ATOMIC 결정 7, 2026-12-05). 지금 화면이 나중에 부르는 이 앱 파일은 없어 판이 어긋나도 문제없다
       if ('serviceWorker' in navigator) {
-        window.addEventListener('load', function() {
-          navigator.serviceWorker.register('service-worker.js') // 실제 파일 이름(예전 'sw.js'는 없는 파일이라 등록이 늘 실패해 오프라인 저장이 꺼져 있었다, 2026-11-04)
-            .then(function(reg) { console.log('SW registered'); })
+        document.addEventListener('DOMContentLoaded', function() {
+          var sw = navigator.serviceWorker;
+          sw.register('service-worker.js') // 실제 파일 이름(예전 'sw.js'는 없는 파일이라 등록이 늘 실패해 오프라인 저장이 꺼져 있었다, 2026-11-04)
+            .then(function(reg) { if (reg.waiting && sw.controller) reg.waiting.postMessage({ type: 'worklog-apply' }); })
             .catch(function(err) { console.log('SW error', err); });
         });
       }
@@ -906,6 +910,7 @@
       <div class="sec-t">💾 연동 파일 저장 상태</div>
       <div class="hint">사진·연락처·특이사항은 이 기기에 자동 저장되어, 앱을 껐다 켜도 그대로 유지됩니다. 새로 불러오기 전까지 다시 연동할 필요가 없습니다.</div>
       <div class="hint" id="save-status">계산 중...</div>
+      <div class="hint" id="offline-status"></div>
 
       <div class="sec-t">📋 방배정 명단 연동</div>
       <div class="hint" id="roster-status"></div>
@@ -1729,7 +1734,7 @@ function openData(){
   document.getElementById("set-supervisor").value=sup();
   document.getElementById("exp-to").value=todayStr();
   document.getElementById("exp-from").value=addDays(todayStr(),-30);
-  renderRosterStatus();renderLeaveStatus();renderSaveStatus();renderDriveStatus();
+  renderRosterStatus();renderLeaveStatus();renderSaveStatus();renderOfflineStatus();renderDriveStatus();
   try{if(window.Handover&&Handover.version===2)Handover.renderSettings();}catch(e){}
   document.getElementById("cat-editor-wrap").style.display="none";
   document.getElementById("leave-clear-btn").style.display=(DB.homeleave&&DB.homeleave.map)?"block":"none";
@@ -1743,6 +1748,20 @@ async function renderSaveStatus(){
   Object.values(DB.contacts||{}).forEach(c=>{if(c&&(c.phone||c.phone2||c.phone3))nPhone++; if(c&&c.note)nNote++;});
   el.innerHTML=`현재 저장: 연락처 <b>${nPhone}</b>명 · 특이사항 <b>${nNote}</b>명 · 사진 <b>…</b>명`;
   try{const ph=await photoAll(); el.innerHTML=`현재 저장: 연락처 <b>${nPhone}</b>명 · 특이사항 <b>${nNote}</b>명 · 사진 <b>${Object.keys(ph).length}</b>명`;}catch(e){}
+}
+
+/* 오프라인 준비 — 이 창의 서비스 워커에게 이번 판의 화면·업무 공유를 지문이 맞게 저장해 두었는지 묻는다(WORKLOG-SW-ATOMIC) */
+function renderOfflineStatus(){
+  const el=document.getElementById("offline-status"); if(!el)return;
+  const no=()=>{el.innerHTML="📴 오프라인 준비: <b>안 됨</b> — 인터넷이 되는 곳에서 앱을 닫았다가 다시 열어 주세요";};
+  const c=navigator.serviceWorker&&navigator.serviceWorker.controller;
+  if(!c||typeof MessageChannel!=="function"){no();return;}
+  el.textContent="📴 오프라인 준비: 확인 중…";
+  const ch=new MessageChannel();let done=false;
+  const t=setTimeout(()=>{if(!done){done=true;no();}},3000);
+  ch.port1.onmessage=e=>{if(done)return;done=true;clearTimeout(t);const d=e.data||{};
+    if(d.ready)el.innerHTML=`📴 오프라인 준비: <b>됨</b> · 판 ${esc(d.release)}`;else no();};
+  try{c.postMessage({type:"worklog-status"},[ch.port2]);}catch(e){done=true;clearTimeout(t);no();}
 }
 
 /* 당일일지 / 당일상담 모아보기 */

@@ -29,11 +29,13 @@
 
 ```
 /
-├── index.html            ← 메인 앱 (단일 파일)
+├── index.html            ← 메인 앱
+├── handover.js           ← 업무 공유(📨) — index.html이 handover.js?v=4로 부른다
 ├── manifest.json         ← PWA 매니페스트
-├── service-worker.js     ← 오프라인 캐싱
-├── icons8-home2-192.png  ← 앱 아이콘 (192px)
-├── icons8-home2-512.png  ← 앱 아이콘 (512px)
+├── service-worker.js     ← 오프라인 캐싱(판마다 화면·업무 공유 지문 고정)
+├── icons/
+│   ├── icons8-home2-192.png  ← 앱 아이콘 (192px)
+│   └── icons8-home2-512.png  ← 앱 아이콘 (512px)
 └── README.md
 ```
 
@@ -51,14 +53,15 @@
 ### 2단계 — 파일 업로드
 
 저장소 페이지에서 **Add file → Upload files** 클릭 후  
-아래 파일을 모두 업로드:
+아래 파일을 모두 업로드(아이콘은 `icons` 폴더째 — 폴더 경로가 다르면 서비스 워커 설치가 아이콘을 못 받는다):
 
 ```
 index.html
+handover.js
 manifest.json
 service-worker.js
-icons8-home2-192.png
-icons8-home2-512.png
+icons/icons8-home2-192.png
+icons/icons8-home2-512.png
 ```
 
 **Commit changes** 버튼 클릭
@@ -132,7 +135,15 @@ icons8-home2-512.png
 - **백업 권장**: ⚙️ 설정 → 전체 백업 내보내기로 정기적으로 백업하세요
 - **방배정 명단**: ⚙️ 설정 → 방배정 엑셀 불러오기로 매년 초 갱신
 - **사진 등록**: ⚙️ 설정 → 사진팩(JSON) 불러오기 또는 PDF 직접 불러오기
-- **오프라인**: 한 번 접속 후엔 인터넷 없이도 핵심 기능 사용 가능
+- **오프라인**: 한 번 접속 후엔 인터넷 없이도 핵심 기능 사용 가능 — ⚙️ 설정 → 연동 파일 저장 상태의 "📴 오프라인 준비: 됨 · 판 v9"로 확인(새 태블릿은 인터넷이 되는 곳에서 앱을 닫았다가 다시 열면 준비됨)
+
+### 새 판으로 바꿀 때(서비스 워커 — WORKLOG-SW-ATOMIC)
+
+- `index.html`을 고치면 `npm test`가 새 지문과 캐시 이름을 알려 준다 → `service-worker.js`의 `RELEASE.shell` 지문과 `CACHE_NAME`(`pwa-worklog-han-v<번호>-<화면 지문 앞 8자>`, 번호 하나 올림 — 새 판은 번호가 낮은 판 캐시만 지우므로 꼭 올린다, 시험이 직전 커밋과 비교)을 고친다. 지문이 바뀌어야 태블릿이 새 판을 설치한다.
+- 필수 파일(`index.html`·`handover*.js`)은 `.gitattributes`로 어느 PC에서나 LF로 받는다 — 웹에서 손으로 올릴 때도 이 저장소에서 받은 파일 그대로 올린다(줄바꿈이 바뀌면 지문이 달라 새 판이 설치되지 않는다).
+- `handover.js`는 이미 배포한 파일의 내용을 바꾸지 않는다(GitHub Pages는 `?v=`를 무시해 옛 화면도 같은 주소에서 새 내용을 받게 된다). 고칠 땐 새 파일 이름(예: `handover-5.js`)으로 만들고 `index.html`의 `<script src>`·`RELEASE.script`·시험의 배포 스크립트 지문 목록을 함께 바꾼다. 옛 파일은 그대로 둔다.
+- 되돌리기도 새 판으로만 — 되돌릴 화면·스크립트로 새 지문·새 캐시 번호를 만든다. 서비스 워커의 구조(지문 확인·화면 마지막 저장·기다렸다 켜기)는 되돌리지 않는다(`tests/service-worker.test.mjs`가 막는다).
+- 새 판은 설치 뒤 기다렸다가, 앱을 켤 때 그 창 하나뿐이면 켜진다. 지금 화면은 다시 열지 않고 새 화면은 다음 실행부터 보인다(입력 중 다시 열려 내용을 잃지 않게). 창을 여러 개 띄워 두면 모두 닫힐 때 바뀐다.
 
 ---
 
