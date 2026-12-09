@@ -10,7 +10,7 @@
    - Google 인증·Drive API·Apps Script: 서비스 워커가 손대지 않음
    ===================================================== */
 
-const CACHE_NAME = 'pwa-worklog-han-v9-609d2ee6';
+const CACHE_NAME = 'pwa-worklog-han-v10-7f5ce16e';
 /* 이 앱 캐시 판정 — 같은 주소의 다른 기숙사 앱 캐시는 지우지 않는다(원본 규칙: ROSA scripts/dorm-pwa) */
 const OWN_PREFIXES = ['pwa-worklog-han-v', 'dormitory-journal-v'];
 function isOwnCache(key) {
@@ -22,8 +22,8 @@ const LIB_CACHE = 'pwa-worklog-han-lib';
 
 /* 이번 판의 필수 묶음과 지문(SHA-256, 16진수) — 설치는 script → shell 순서로 저장한다 */
 const RELEASE = {
-  script: ['./handover.js?v=4', 'a272399f5c85d442b5ba673f4a53cd0fddee5176beed3fb8747786e42bd6e560'],
-  shell: ['./index.html', '609d2ee692971fdd60e07688479360bd41d57d12b5e9802cb3714b34e113ed5f'],
+  script: ['./handover-5.js', '312a6e994b0c9dbd8175b126cca9e5be5fbfb6a20103f1f7e0b772c2716a38c8'],
+  shell: ['./index.html', '7f5ce16e195646a2d19d97a610ed89578560575a17f0d29b78bd785a5457b33c'],
 };
 /* 있으면 좋은 이 앱 파일(실패해도 설치를 막지 않음) */
 const EXTRAS = ['./manifest.json', './icons/icons8-home2-192.png', './icons/icons8-home2-512.png'];

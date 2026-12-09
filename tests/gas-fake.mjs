@@ -167,10 +167,20 @@ function makeDrive(clock) {
   };
   const Drive = {
     Files: {
+      // 미리 받는 파일 번호 — 진짜처럼 만들기에 id로 넘길 수 있고, 이미 있는 번호로 만들면 거절(409)
+      generateIds(o = {}) {
+        d.calls.push(["generateIds", o.count]);
+        failIf("generateIds");
+        d.gen = d.gen || new Set();
+        const ids = Array.from({ length: o.count || 10 }, () => { const id = "gen" + String(++d.seq).padStart(8, "0") + "XyZ"; d.gen.add(id); return id; });
+        return { kind: "drive#generatedIds", space: o.space, ids };
+      },
       create(res, blob, opt = {}) {
         d.calls.push(["create", res.name]);
+        if (res.id !== undefined && !(d.gen && d.gen.has(res.id))) throw new Error("가짜: 미리 받지 않은 파일 번호입니다");
+        if (res.id !== undefined && d.files.has(res.id)) throw new Error("API call to drive.files.create failed with error: A file already exists with the provided ID.");
         failIf("create");
-        const id = "drv" + String(++d.seq).padStart(8, "0") + "XyZ";
+        const id = res.id !== undefined ? res.id : "drv" + String(++d.seq).padStart(8, "0") + "XyZ";
         const bytes = blob ? Uint8Array.from(blob.bytes.map(b => (b + 256) % 256)) : null;
         const f = { id, name: String(res.name), mimeType: res.mimeType || (blob ? blob.type : "application/octet-stream"), parents: [...(res.parents || [])],
           trashed: false, createdTime: new Date(clock.now + d.seq).toISOString(), description: res.description, appProperties: res.appProperties ? { ...res.appProperties } : undefined, bytes };
@@ -182,6 +192,7 @@ function makeDrive(clock) {
       get(id, o = {}) {
         d.calls.push(["get", id]);
         failIf("get");
+        if (d.onGet) { const fn = d.onGet; d.onGet = null; fn(id); }
         if (o.alt) throw new Error("가짜: alt=media는 쓰지 않습니다");
         const f = d.files.get(id);
         if (!f) throw new Error("API call to drive.files.get failed with error: File not found: " + id);
@@ -439,20 +450,20 @@ export function makeServer(opt = {}) {
     set failFlush(n) { failFlush = n; },
     get opens() { return opens; },
     sheet: n => ss.getSheetByName(n),
-    // 웹 앱에 POST를 보낸 것처럼 doPost를 부르고 JSON 응답을 돌려줌 — 객체면 v3 앱처럼 proto 3을 붙인 머리 한 줄(+ rest가 있으면 줄바꿈 뒤 내용),
-    // 문자열이면 그대로(옛 판·깨진 요청 시험용). 모든 응답에 proto 3이 있는지 확인한 뒤 그 칸은 빼고 돌려줌
-    // 글 쓰기(post·ack·addto·withdraw)에 who가 없으면 그 코드의 지금 사감 ID를 채움(앱이 항목을 만든 팀원 ID를 보내는 것처럼 — who 자체는 따로 시험)
+    // 웹 앱에 POST를 보낸 것처럼 doPost를 부르고 JSON 응답을 돌려줌 — 객체면 v4 앱처럼 proto 4를 붙인 머리 한 줄(+ rest가 있으면 줄바꿈 뒤 내용),
+    // 문자열이면 그대로(옛 판·깨진 요청 시험용). 모든 응답에 proto 4가 있는지 확인한 뒤 그 칸은 빼고 돌려줌
+    // 글 쓰기(post·ack·act·close·addto·withdraw)에 who가 없으면 그 코드의 지금 사감 ID를 채움(앱이 항목을 만든 팀원 ID를 보내는 것처럼 — who 자체는 따로 시험)
     call(body, rest) {
-      if (typeof body === "object" && ["post", "ack", "addto", "withdraw"].includes(body.op) && !("who" in body)) {
+      if (typeof body === "object" && ["post", "ack", "act", "close", "addto", "withdraw"].includes(body.op) && !("who" in body)) {
         const norm = c => String(c ?? "").replace(/[\s-]/g, "").toUpperCase(), sh = ss.sheets.get("사감");
         const row = sh ? sh.rowsOf(6).find(r => norm(r[2]) === norm(body.code)) : null;
         body = { ...body, who: row ? String(row[0]).trim() : "" };
       }
-      const contents = typeof body === "string" ? body : JSON.stringify("proto" in body ? body : { proto: 3, ...body }) + (rest === undefined ? "" : "\n" + rest);
+      const contents = typeof body === "string" ? body : JSON.stringify("proto" in body ? body : { proto: 4, ...body }) + (rest === undefined ? "" : "\n" + rest);
       const out = run("web", () => ctx.doPost({ postData: { contents, type: "text/plain" } }));
       if (out.getMimeType() !== "JSON") throw new Error("응답 형식이 JSON이 아닙니다");
       const r = JSON.parse(out.getContent());
-      if (r.proto !== 3) throw new Error("응답에 proto 3이 없습니다: " + out.getContent().slice(0, 200));
+      if (r.proto !== 4) throw new Error("응답에 proto 4가 없습니다: " + out.getContent().slice(0, 200));
       delete r.proto;
       return r;
     },

@@ -22,6 +22,7 @@ const NEW_SCRIPT = Buffer.from("/* 다음 판 업무 공유 */");
 // 이미 배포한 업무 공유 스크립트 파일 → 지문(이 파일들의 내용은 바꾸지 않는다 — 고칠 땐 새 이름, README "새 판으로 바꿀 때")
 const DEPLOYED_SCRIPTS = {
   "handover.js": "a272399f5c85d442b5ba673f4a53cd0fddee5176beed3fb8747786e42bd6e560",
+  "handover-5.js": "312a6e994b0c9dbd8175b126cca9e5be5fbfb6a20103f1f7e0b772c2716a38c8",
 };
 
 const keyOf = r => (typeof r === "string" ? r : r.url);

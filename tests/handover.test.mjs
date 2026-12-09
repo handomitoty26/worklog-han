@@ -167,7 +167,7 @@ function makeClient(s, opt = {}) {
   const timers = fakeTimers(clock);
   const net = { down: false, hang: false, gate: null, drop: 0, raw: null, onFetch: null, calls: [] };
   const servers = opt.servers || { [URL1]: s };
-  const log = { notify: [], alert: [], confirm: [] };
+  const log = { notify: [], alert: [], confirm: [], urls: [], dropped: [] };
   const answers = [];
   const saved = [];
   const doc = opt.doc || null;
@@ -191,6 +191,10 @@ function makeClient(s, opt = {}) {
     b64enc: b => Buffer.from(b).toString("base64"),
     b64dec: t => (/^[A-Za-z0-9+/]*={0,2}$/.test(t) && t.length % 4 === 0 ? new Uint8Array(Buffer.from(t, "base64")) : null),
     save: (bytes, name) => { if (net.saveFail) return false; saved.push({ name, bytes: Buffer.from(bytes) }); return true; },
+    // 조치 사진 — 고른 파일의 shrink(줄인 결과를 돌려주는 함수, 없으면 bytes 그대로), 임시 주소는 번호로 흉내 내고 만들고 지운 것을 적음
+    shrinkPhoto: f => (f.shrink ? f.shrink() : Promise.resolve(f.bytes)),
+    photoUrl: b => { const u = "blob:photo-" + (log.urls.length + 1) + "-" + b.length; log.urls.push(u); return u; },
+    dropUrl: u => { log.dropped.push(u); },
     fetch(url, o) {
       const nl = o.body.indexOf("\n");
       const req = JSON.parse(nl < 0 ? o.body : o.body.slice(0, nl));
@@ -463,11 +467,11 @@ test("서버 응답 판정", () => {
   const me = { id: "S01", name: "김사감" };
   // 판 3 서버 응답(proto 칸을 붙임) · 판을 그대로 넣는 raw
   const raw3 = (body, status = 200) => ({ kind: "resp", status, body });
-  const resp = (body, status = 200) => raw3(body && typeof body === "object" && !Array.isArray(body) ? { proto: 3, ...body } : body, status);
+  const resp = (body, status = 200) => raw3(body && typeof body === "object" && !Array.isArray(body) ? { proto: 4, ...body } : body, status);
   const ODD = { k: "retry", msg: "서버 응답이 이상합니다" };
-  // 판이 다르면(없음·2·"3") 다른 판정보다 먼저 "proto" — 옛 서버의 거절도 글마다 영구 거절로 받지 않음(설계 표 28·36)
+  // 판이 다르면(없음·2·3·"4") 다른 판정보다 먼저 "proto" — 옛 서버의 거절도 글마다 영구 거절로 받지 않음(설계 표 28·36)
   const PROTO = { k: "proto", msg: "앱을 새로 고쳐 주세요 — 서버 판이 바뀌었습니다(보낼 글은 그대로 남아 있습니다)" };
-  for (const pv of [undefined, 2, "3", 4]) {
+  for (const pv of [undefined, 2, 3, "4", 5]) {
     assert.deepEqual(P.judge(raw3({ ok: true, me, items: [], proto: pv })), PROTO, String(pv));
     assert.deepEqual(P.judge(raw3({ ok: false, error: "bad", message: "없는 글", proto: pv })), PROTO, String(pv));
     assert.deepEqual(P.judge(raw3({ ok: false, error: "auth", proto: pv })), PROTO, String(pv));
@@ -506,11 +510,15 @@ test("서버 응답 판정", () => {
   assert.deepEqual(P.judge(resp({ ok: "true", me })), { k: "retry", msg: "서버 오류" });
 });
 
-test("받은 항목 정리 — 판 3 모양·옛 글(v2)·확인은 사감마다 한 건·조치 완료·받는 사람·400건(미조치 먼저)·명단·문장·받는 사람 계산", () => {
+test("받은 항목 정리 — 판 3 모양·옛 글(v2)·확인은 사감마다 한 건·조치(받는 사람마다)·끝냄·끝남·받는 사람·400건(미조치 먼저)·명단·문장·받는 사람 계산", () => {
   const at = stamp(NOW);
   const good = { id: "abcd1", at, date: "2026-11-25", time: "13:30", place: "태하관", sid: "S01", name: "김사감", body: "본문", v: 3, bad: false, scope: "전체",
-    urgent: false, need: false, to: [{ id: "S02", name: "이사감", on: true }], adds: [], acks: [], done: null };
+    urgent: false, need: false, to: [{ id: "S02", name: "이사감", on: true }], adds: [], acks: [], dones: [], close: null, rev: 0 };
   assert.deepEqual(P.cleanItem(good), good);
+  // 변경 순서(rev) — 없으면 0, 0 이상 정수만(아니면 itemOk가 받지 않음)
+  assert.equal(P.cleanItem({ ...good, rev: 7 }).rev, 7);
+  assert.equal(P.cleanItem({ ...good, rev: undefined }).rev, 0);
+  for (const r of [-1, 1.5, "3", null]) assert.equal(P.itemOk({ ...good, rev: r }), false, String(r));
   assert.equal(P.cleanItem(null), null);
   for (const ch of [{ id: "a" }, { at: "2026-11-25 12:00" }, { sid: "X01" }, { body: 5 }, { id: undefined }, { v: 1 }, { v: undefined }, { v: "3" },
     { scope: "태하관" }, { scope: undefined }]) assert.equal(P.cleanItem({ ...good, ...ch }), null, JSON.stringify(ch));
@@ -529,16 +537,29 @@ test("받은 항목 정리 — 판 3 모양·옛 글(v2)·확인은 사감마다
   // 더한 기록 — 모양 맞는 ID만
   const adds = [{ at, ids: ["S03", "X", 5, "S04"] }, { at: "어제", ids: ["S05"] }, { at, ids: [] }, { at, ids: "S06" }];
   assert.deepEqual(P.cleanItem({ ...good, adds }).adds, [{ at, ids: ["S03", "S04"] }]);
-  // 조치 완료 — 글마다 한 건, 메모 200자
-  const done = { sid: "S02", name: "이사감", at, memo: "라".repeat(200) };
-  assert.deepEqual(P.cleanItem({ ...good, done: { ...done, kind: "done" } }).done, done);
-  for (const ch of [{ memo: "라".repeat(201) }, { memo: 5 }, { memo: undefined }, { sid: "X" }, { at: "어제" }, { name: 5 }])
-    assert.equal(P.cleanItem({ ...good, done: { ...done, ...ch } }).done, null, JSON.stringify(ch).slice(0, 40));
-  // 미조치 — 판 3 정상·조치 필요·완료 없음(보내는 중인 내 완료는 완료로 세지 않음)
-  const need = P.cleanItem({ ...good, need: true });
-  assert.deepEqual([P.isOpen(need), P.isOpen(P.cleanItem({ ...good, need: true, done })), P.isOpen({ ...need, done: { ...done, pending: true } }),
+  // 조치 — 받는 사람마다 한 건(먼저 온 것), 내용 200자(옛 빈 내용도 받음), 사진 번호 3장까지·겹침 없음
+  const done = { sid: "S02", name: "이사감", at, memo: "라".repeat(200), ph: ["drv00000001XyZ", "drv00000002XyZ"] };
+  assert.deepEqual(P.cleanItem({ ...good, dones: [{ ...done, kind: "done", rid: "x" }, { ...done, memo: "두 번째" }] }).dones, [done]);
+  assert.deepEqual(P.cleanItem({ ...good, dones: [{ ...done, memo: "", ph: [] }] }).dones, [{ ...done, memo: "", ph: [] }]);
+  for (const ch of [{ memo: "라".repeat(201) }, { memo: 5 }, { memo: undefined }, { sid: "X" }, { at: "어제" }, { name: 5 }, { ph: undefined }, { ph: "drv00000001XyZ" },
+    { ph: ["drv00000001XyZ", "drv00000001XyZ"] }, { ph: ["drv0000000aXyZ", "drv0000000bXyZ", "drv0000000cXyZ", "drv0000000dXyZ"] }, { ph: ["../x/drv00001"] }])
+    assert.deepEqual(P.cleanItem({ ...good, dones: [{ ...done, ...ch }] }).dones, [], JSON.stringify(ch).slice(0, 40));
+  assert.deepEqual(P.cleanItem({ ...good, dones: "x" }).dones, []);
+  // 끝냄 — 글마다 한 건(사진 없음)
+  const fin = { sid: "S01", name: "김사감", at, memo: "마무리" };
+  assert.deepEqual(P.cleanItem({ ...good, close: { ...fin, ph: ["drv00000001XyZ"] } }).close, fin);
+  for (const ch of [{ memo: 5 }, { memo: "라".repeat(201) }, { sid: "X" }]) assert.equal(P.cleanItem({ ...good, close: { ...fin, ...ch } }).close, null);
+  // 옛 글(v2)·망가진 글은 조치·끝냄을 붙이지 않음
+  assert.deepEqual([P.cleanItem({ ...good, v: 2, dones: [done], close: fin }).dones, P.cleanItem({ ...good, bad: true, dones: [done], close: fin }).close], [[], null]);
+  // 끝남 — 작성자의 끝냄, 또는 받는 사람(처음 + 더한 사람) 모두의 조치(서버 recs_와 같은 계산 — 결정 12)
+  const two = P.cleanItem({ ...good, need: true, to: [{ id: "S02", name: "이사감", on: true }, { id: "S03", name: "박", on: false }] });
+  const d2 = { ...done, ph: [] }, d3 = { ...d2, sid: "S03", name: "박" };
+  assert.deepEqual([P.closedOf(two), P.closedOf({ ...two, dones: [d2] }), P.closedOf({ ...two, dones: [d2, d3] }), P.closedOf({ ...two, close: fin }),
+    P.closedOf({ ...two, to: [], dones: [] }), P.closedOf({ ...two, dones: [d2, { ...d3, sid: "S04" }] })], [false, false, true, true, false, false]);
+  // 미조치 — 판 3 정상·조치 필요·끝나지 않음
+  assert.deepEqual([P.isOpen(two), P.isOpen({ ...two, dones: [d2] }), P.isOpen({ ...two, dones: [d2, d3] }), P.isOpen({ ...two, close: fin }),
     P.isOpen(P.cleanItem({ ...good, v: 2, need: true })), P.isOpen(P.cleanItem({ ...good, bad: true, need: true })), P.isOpen(P.cleanItem(good))],
-    [true, false, true, false, false, false]);
+    [true, true, false, false, false, false, false]);
   // 받는 사람 ID
   assert.deepEqual([P.rcpts(P.cleanItem(good)), P.rcpts(o2), P.rcpts(b3)], [["S02"], [], []]);
   // 어긋난 항목은 잘라 보여 주지 않고 버림(감사실장 P3-16)
@@ -640,18 +661,22 @@ test("화면 목록 합치기·확인 안 한 것 판정(칩·나에게·툴바�
   assert.deepEqual(p.to, [{ id: "S02", name: "이사감", on: true }, { id: "S03", name: "박교사", on: true }, { id: "S09", name: "", on: true }]);
   assert.equal(v[1].seq, 5);
   assert.deepEqual(v[2].acks, [{ sid: "S01", name: "김사감", at: stamp(NOW), pending: true }]);
-  // 보내는 중인 내 조치 완료 — 표시는 하되 미조치로 셈(설계 표 15)
-  assert.deepEqual(v[3].done, { sid: "S01", name: "김사감", at: stamp(NOW), memo: "", pending: true });
+  // 판 4 전에 남은 내 조치 완료(kind done)는 화면에 그리지 않음(못 보낸 글로 옮김 — 조치는 [조치했어요]로 바로 보냄) — 미조치 그대로
+  assert.deepEqual([v[3].dones, v[3].close, v[3].acks], [[], null, []]);
   assert.equal(P.isOpen(v[3]), true);
   assert.deepEqual(cache, snapshot);
   // 사감을 아직 모르면 보내는 중 글도 보이지 않음(누구 글인지 확인한 뒤에만)
   assert.deepEqual(P.mergeView(null, [post("itemP")], cf, null, NOW, SV1), []);
   const already = { items: [it("itemA", "S02", NOW, { acks: [{ sid: "S01", name: "김사감", at: stamp(NOW) }] })] };
   assert.equal(P.mergeView(already, [ox("ack", "itemA", { cf, me: "S01", sv: SV1 })], cf, me, NOW, SV1)[0].acks.length, 1);
-  // 이미 조치 완료된 글 — 보내는 중인 내 완료로 덮지 않음(글마다 한 건)
-  const fin = { sid: "S03", name: "박교사", at: stamp(NOW), memo: "끝" };
-  const doneItem = { items: [it("itemD", "S02", NOW, { need: true, done: fin })] };
-  assert.deepEqual(P.mergeView(doneItem, [ox("ack", "itemD", { kind: "done", cf, me: "S01", sv: SV1 })], cf, me, NOW, SV1)[0].done, fin);
+  // 받아 둔 조치·끝냄은 복사본으로(화면 쪽을 고쳐도 받아 둔 목록은 그대로)
+  const fin = { sid: "S02", name: "이사감", at: stamp(NOW), memo: "끝", ph: ["drv00000001XyZ"] };
+  const doneItem = { items: [it("itemD", "S01", NOW, { need: true, dones: [fin], close: { sid: "S01", name: "김사감", at: stamp(NOW), memo: "마무리" } })] };
+  const dv = P.mergeView(doneItem, [ox("ack", "itemD", { kind: "done", cf, me: "S01", sv: SV1 })], cf, me, NOW, SV1)[0];
+  assert.deepEqual([dv.dones, dv.close.memo], [[fin], "마무리"]);
+  dv.dones[0].ph.push("drv00000009XyZ");
+  dv.close.memo = "바꿈";
+  assert.deepEqual([doneItem.items[0].dones[0].ph, doneItem.items[0].close.memo], [["drv00000001XyZ"], "마무리"]);
   // 새 판 항목은 서버 지문·사감이 맞을 때만 보이고, 서버 지문을 아직 모르면 안 보임
   const nb = [ox("post", id20("sv1"), { cf, me: "S01", sv: SV1 }), ox("post", id20("sv2"), { cf, me: "S01", sv: SV2 }), ox("post", id20("sv3"), { cf, me: "S02", sv: SV1 })];
   assert.deepEqual(P.mergeView(null, nb, cf, me, NOW, SV1).map(x => [x.id, x.seq]), [[id20("sv1"), 0]]);
@@ -668,7 +693,7 @@ test("화면 목록 합치기·확인 안 한 것 판정(칩·나에게·툴바�
   assert.equal(P.isUnread(it("itemAdd", "S02", NOW, { to: [{ id: "S03", name: "박교사", on: true }, { id: "S01", name: "김사감", on: false }] }), me, NOW), true);
   assert.equal(P.isUnread({ ...fresh, acks: [{ sid: "S03", name: "박", at: stamp(NOW) }] }, me, NOW), true);
   assert.equal(P.isUnread({ ...fresh, acks: [{ sid: "S01", name: "김사감", at: stamp(NOW) }] }, me, NOW), false);
-  assert.equal(P.isUnread(it("itemDone", "S02", NOW, { need: true, done: fin }), me, NOW), true);
+  assert.equal(P.isUnread(it("itemDone", "S02", NOW, { need: true, close: { sid: "S02", name: "이사감", at: stamp(NOW), memo: "끝" } }), me, NOW), true);
   assert.equal(P.isUnread(it("itemBad", "S02", NOW, { bad: true, scope: "" }), me, NOW), false);
   // 옛 글(v2) — 작성자 말고 모두, 7일 안, 내 확인이 없으면
   const o2 = (ms, o = {}) => it("itemV2", "S02", ms, { v: 2, ...o });
@@ -738,8 +763,8 @@ test("두 사감 끝까지 — 글 올리기(받는 사람·조치 필요)·받�
   assert.deepEqual(C.S.me, { id: s.staff[2].id, name: "박교사", team: "교사" });
   assert.equal(A.S.sv, SV1);
   const c0 = A.net.calls[0];
-  assert.deepEqual([c0.url, c0.op, c0.req.code, c0.req.proto, c0.rest], [URL1, "list", raw(s.staff[0].code), 3, null]);
-  assert.equal(c0.o.body, JSON.stringify({ proto: 3, op: "list", code: raw(s.staff[0].code), data: {} }));
+  assert.deepEqual([c0.url, c0.op, c0.req.code, c0.req.proto, c0.rest], [URL1, "list", raw(s.staff[0].code), 4, null]);
+  assert.equal(c0.o.body, JSON.stringify({ proto: 4, op: "list", code: raw(s.staff[0].code), data: {} }));
   assert.deepEqual([c0.o.method, c0.o.credentials, c0.o.cache, c0.o.redirect], ["POST", "omit", "no-store", "follow"]);
   assert.deepEqual(c0.o.headers, { "Content-Type": "text/plain;charset=utf-8" });
   // 받아 둔 팀 명단(번호순·소속)
@@ -777,23 +802,34 @@ test("두 사감 끝까지 — 글 올리기(받는 사람·조치 필요)·받�
   const a1 = ackRows(s);
   assert.equal(a1.length, 1);
   assert.deepEqual(a1[0].slice(0, 4), [id, s.staff[1].id, "이사감", s.ctx.labelOf_("ack")]);
-  assert.equal(await B.t.ack(id, "done", "  302호 확인함  "), "");
-  await B.flush();
-  const a2 = ackRows(s);
+  // 받는 사람의 조치 — 내용을 적어 바로 보냄(보낼 목록을 쓰지 않음 — 결정 13)
+  B.t.openAct(id, "act");
+  B.t.setActMemo("  302호 확인함  ");
+  assert.equal(await B.t.sendAct(), "");
+  assert.equal(B.S.act, null);
+  const ac = B.net.calls.at(-1);
+  assert.deepEqual([ac.op, ac.req.who, ac.req.data.id, ac.req.data.memo, ac.req.data.photos, ac.rest], ["act", s.staff[1].id, id, "302호 확인함", undefined, null]);
+  assert.match(ac.req.data.req, ID20);
+  assert.equal(B.store.m.has(K.outbox), false);
+  const a2 = s.sheet("확인").rowsOf(8);
   assert.equal(a2.length, 2);
-  assert.deepEqual([a2[1][3], a2[1][5]], [s.ctx.labelOf_("done"), "302호 확인함"]);
-  // 응답의 조치 완료가 바로 받아 둔 목록에
-  assert.deepEqual(B.S.cache.items[0].done, { sid: s.staff[1].id, name: "이사감", at: a2[1][4], memo: "302호 확인함" });
+  assert.deepEqual([a2[1][3], a2[1][5], a2[1][6]], [s.ctx.labelOf_("done"), "302호 확인함", ""]);
+  // 응답의 조치가 바로 받아 둔 목록에
+  assert.deepEqual(B.S.cache.items[0].dones, [{ sid: s.staff[1].id, name: "이사감", at: a2[1][4], memo: "302호 확인함", ph: [] }]);
 
-  // 작성자도 조치 완료를 누를 수 있지만 글마다 한 건 — 먼저 적힌 것이 남음
+  // 받는 사람(이사감) 모두 조치 — 끝난 글. 작성자의 끝내기는 거절되고 지금 글로 바뀜, 적은 내용은 남김
   await A.ho.sync();
-  assert.equal(await A.t.ack(id, "done", "내가 끝냄"), "");
-  await A.flush();
-  assert.equal(ackRows(s).length, 2);
   const av = A.t.view()[0];
   assert.deepEqual(av.acks.map(a => [a.sid, a.name]), [[s.staff[1].id, "이사감"]]);
-  assert.deepEqual([av.done.name, av.done.memo, av.done.pending], ["이사감", "302호 확인함", undefined]);
-  assert.equal(P.isOpen(av), false);
+  assert.deepEqual([av.dones.map(d => [d.name, d.memo]), av.close, P.isOpen(av)], [[["이사감", "302호 확인함"]], null, false]);
+  A.t.openAct(id, "close");
+  A.t.setActMemo("내가 끝냄");
+  assert.equal(await A.t.sendAct(), "받는 사람이 모두 조치해 이미 끝난 글입니다");
+  assert.equal(ackRows(s).length, 2);
+  assert.deepEqual([A.S.act.memo, A.S.act.msg], ["내가 끝냄", "받는 사람이 모두 조치해 이미 끝난 글입니다"]);
+  A.answers.push(true);
+  A.t.closeAct();
+  assert.equal(A.S.act, null);
 
   assert.equal(await A.t.withdraw(id), "");
   assert.equal(A.t.view().length, 0);
@@ -1320,7 +1356,9 @@ test("삭제 — 없는 글은 조용히 지움, 남의 글은 못 보낸 글로
 
   A.store.failSet = new Set([K.outbox]);
   assert.equal(await A.t.withdraw(id), WD_FAIL);
-  assert.equal(await A.t.ack(id, "done", "x"), ACK_FAIL);
+  assert.equal(await A.t.ack(id, "ack"), ACK_FAIL);
+  // 조치는 보낼 목록에 넣지 않음(판 4 — [조치했어요]로 바로 보냄)
+  assert.equal(await A.t.ack(id, "done", "x"), "");
   A.store.failSet = null;
   // 삭제 예약 100건 한도
   A.net.down = true;
@@ -1681,7 +1719,7 @@ test("이상한 응답은 받지 않음·판이 다르면 띠만·다시 켜면 
   const s = boot();
   const A = makeClient(s);
   const me = { id: s.staff[0].id, name: "김사감", team: "사감" };
-  const j3 = o => JSON.stringify({ proto: 3, ...o });
+  const j3 = o => JSON.stringify({ proto: 4, ...o });
   const cases = [
     { status: 200, text: "<html>로그인</html>" },
     { status: 500, text: j3({ ok: true, me, items: [], team: [], phrases: [] }) },
@@ -1693,14 +1731,19 @@ test("이상한 응답은 받지 않음·판이 다르면 띠만·다시 켜면 
     { status: 200, text: j3({ ok: true, me: { id: me.id, name: "가".repeat(41) }, items: [], team: [], phrases: [] }) },
     // 글·팀 명단의 칸이 하나라도 빠지거나 틀리면 그 응답 전체를 받지 않음(볼 수 있는 범위·미조치 판단 — 감사 지적)
     { status: 200, text: j3({ ok: true, me, items: [{ junk: 1 }], team: [], phrases: [] }) },
-    ...["bad", "urgent", "need", "scope", "to", "adds", "acks", "done"].map(k => {
+    ...["bad", "urgent", "need", "scope", "to", "adds", "acks", "dones", "close"].map(k => {
       const it = { id: "miss0001", at: stamp(NOW), date: "2026-11-25", time: "10:00", place: "", sid: "S99", name: "이", body: "b", v: 3, bad: false, scope: "사감",
-        urgent: false, need: true, to: [{ id: me.id, name: me.name, on: true }], adds: [], acks: [], done: null };
+        urgent: false, need: true, to: [{ id: me.id, name: me.name, on: true }], adds: [], acks: [], dones: [], close: null };
       delete it[k];
       return { status: 200, text: j3({ ok: true, me, items: [it], team: [], phrases: [] }) };
     }),
     { status: 200, text: j3({ ok: true, me, items: [{ id: "miss0002", at: stamp(NOW), date: "2026-11-25", time: "10:00", place: "", sid: "S99", name: "이", body: "b", v: 3, bad: false,
-      scope: "사감", urgent: false, need: true, to: [{ id: "X1", name: "틀린 ID", on: true }], adds: [], acks: [], done: null }], team: [], phrases: [] }) },
+      scope: "사감", urgent: false, need: true, to: [{ id: "X1", name: "틀린 ID", on: true }], adds: [], acks: [], dones: [], close: null }], team: [], phrases: [] }) },
+    // 조치 한 건이라도 모양이 틀리면(사진 번호·내용) — 미조치 판단이 바뀌므로 응답 전체를 받지 않음
+    ...[{ dones: [{ sid: me.id, name: me.name, at: stamp(NOW), memo: "끝", ph: ["../x"] }] }, { dones: [{ sid: me.id, name: me.name, at: stamp(NOW), memo: "끝" }] },
+      { close: { sid: "S99", name: "이", at: stamp(NOW), memo: 5 } }, { close: "끝" }].map(o => ({ status: 200, text: j3({ ok: true, me, items: [{ id: "miss0003", at: stamp(NOW),
+      date: "2026-11-25", time: "10:00", place: "", sid: "S99", name: "이", body: "b", v: 3, bad: false, scope: "사감", urgent: false, need: true,
+      to: [{ id: me.id, name: me.name, on: true }], adds: [], acks: [], dones: [], close: null, ...o }], team: [], phrases: [] }) })),
     { status: 200, text: j3({ ok: true, me, items: [], team: [{ id: "S99", name: "" }], phrases: [] }) }
   ];
   A.net.raw = () => cases[0];
@@ -1720,14 +1763,15 @@ test("이상한 응답은 받지 않음·판이 다르면 띠만·다시 켜면 
   await A.ho.sync();
   assert.deepEqual([A.S.lastErr, A.S.protoBad], ["점검 중입니다 — 잠시 뒤 다시 됩니다", false]);
   // 판이 다른 서버(옛 서버·새 서버) — "앱을 새로 고쳐 주세요" 띠, 받아 둔 것·보낼 것은 그대로
-  for (const text of [JSON.stringify({ ok: true, me, items: [] }), JSON.stringify({ proto: 2, ok: false, error: "bad", message: "옛 판 거절" }), JSON.stringify({ proto: 4, ok: true, me, items: [], team: [], phrases: [] })]) {
+  for (const text of [JSON.stringify({ ok: true, me, items: [] }), JSON.stringify({ proto: 2, ok: false, error: "bad", message: "옛 판 거절" }),
+    JSON.stringify({ proto: 3, ok: true, me, items: [], team: [], phrases: [] }), JSON.stringify({ proto: 5, ok: true, me, items: [], team: [], phrases: [] })]) {
     A.net.raw = () => ({ status: 200, text });
     await A.ho.sync();
     assert.deepEqual([A.S.lastErr, A.S.protoBad, A.S.me], ["앱을 새로 고쳐 주세요 — 서버 판이 바뀌었습니다(보낼 글은 그대로 남아 있습니다)", true, null], text);
   }
   const xss = '<img src=x onerror="alert(1)"> \'따옴표\'';
   const item = { id: "xss00001", at: stamp(NOW), date: "2026-11-25", time: "10:00", place: "", sid: "S99", name: "<b>이</b>", body: xss, v: 3, bad: false, scope: "전체",
-    urgent: false, need: false, to: [{ id: me.id, name: me.name, on: true }], adds: [], acks: [], done: null };
+    urgent: false, need: false, to: [{ id: me.id, name: me.name, on: true }], adds: [], acks: [], dones: [], close: null };
   A.net.raw = () => ({ status: 200, text: j3({ ok: true, me, items: [item], team: [{ id: "S99", name: "<i>팀</i>", team: "교사" }], phrases: [{ cat: "<b>", text: "<script>x</script>" }] }) });
   await A.ho.sync();
   assert.deepEqual([A.S.lastErr, A.S.protoBad], ["", false]);
@@ -1826,21 +1870,18 @@ test("두 탭 — 보낼 목록·못 보낸 글은 언제나 handover-outbox 잠
   assert.equal(await T2.t.openCompose({ body: "탭2 글", place: "" }), COMPOSE_BUSY);
   assert.equal(T2.t.S.draft, null);
   assert.equal(JSON.parse(st.m.get(K.draft)).body, "탭1 글");
-  const all = await Promise.all([T1.t.submitPost(), T1.t.ack(known, "ack"), T2.t.ack(known, "done", "처리"), T2.t.withdraw("wd000001")]);
+  const all = await Promise.all([T1.t.submitPost(), T1.t.ack(known, "ack"), T2.t.ack(known, "ack"), T2.t.withdraw("wd000001")]);
   assert.deepEqual(all, ["", "", "", ""]);
   await T1.flush();
   // 탭1이 올린 뒤에는 탭2가 열 수 있음
   assert.equal(await T2.t.openCompose({ body: "탭2 글", place: "" }), "");
   T2.t.editDraft({ scope: "전체" });
   assert.equal(await T2.t.submitPost(), "");
-  // 다른 메모로 같은 조치 완료를 다시 누르면 앞의 것을 덮지 않고 알림
-  assert.equal(await T1.t.ack(known, "done", "다른 메모"), "앞서 누른 조치 완료(다른 메모)가 아직 보내지는 중입니다 — 보내진 뒤 다시 누르세요");
-  assert.equal(await T1.t.ack(known, "done", "처리"), "");
   await T1.flush();
   const box = T1.t.peekOutbox();
   assert.deepEqual(box.filter(x => x.op === "post").map(x => x.data.body).sort(), ["탭1 글", "탭2 글"]);
-  assert.equal(box.find(x => x.oid === `a:${known}:done`).data.memo, "처리");
-  assert.deepEqual(box.filter(x => x.op !== "post").map(x => x.oid).sort(), [`a:${known}:ack`, `a:${known}:done`, "w:wd000001"]);
+  // 두 탭이 같은 확인을 눌러도 한 건
+  assert.deepEqual(box.filter(x => x.op !== "post").map(x => x.oid).sort(), [`a:${known}:ack`, "w:wd000001"]);
   T1.net.down = T2.net.down = false;
   await T1.ho.sync();
   await T2.ho.sync();
@@ -2174,7 +2215,7 @@ test("공용 파일 — 서버 문구·이상한 받은 파일·저장 실패, �
   await A.flush();
   const it = t.S.F.items[0];
   const me = { id: s.staff[0].id, name: "김사감" };
-  const resp = o => () => ({ status: 200, text: JSON.stringify({ proto: 3, ...o }) });
+  const resp = o => () => ({ status: 200, text: JSON.stringify({ proto: 4, ...o }) });
   const okGet = { ok: true, me, name: "서식.hwp", size: 3, b64: Buffer.from("abc").toString("base64") };
   A.net.raw = resp({ ok: false, error: "busy", message: "지금 파일을 주고받는 사람이 많습니다 — 잠시 뒤 다시 누르세요" });
   assert.equal(await t.doDownload(it.id), "지금 파일을 주고받는 사람이 많습니다 — 잠시 뒤 다시 누르세요");
@@ -2300,10 +2341,10 @@ test("공용 파일 목록 — 100개씩 [더 보기], 옛 분류, 늦게 온 �
   assert.deepEqual([t.S.F.cat, t.S.F.items.map(i => i.name)], ["옛 분류", ["옛 파일.pdf"]]);
   // 이상한 항목·분류는 빼고 보여 줌
   const me = { id: s.staff[0].id, name: "김사감" };
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: true, me, cats: ["양식", "", 5, "양식"], oldCats: ["양식", "옛것"], next: "bad page!", items: [{ id: "drv00000001XyZ", name: "가.pdf", cat: "양식", size: 3, by: "김", at: "" }, { id: "x" }, null] }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 4, ok: true, me, cats: ["양식", "", 5, "양식"], oldCats: ["양식", "옛것"], next: "bad page!", items: [{ id: "drv00000001XyZ", name: "가.pdf", cat: "양식", size: 3, by: "김", at: "" }, { id: "x" }, null] }) });
   await t.filesLoad(false);
   assert.deepEqual([t.S.F.cats, t.S.F.old, t.S.F.next, t.S.F.items.map(i => i.name)], [["양식"], ["옛것"], "", ["가.pdf"]]);
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: true, me, cats: [] }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 4, ok: true, me, cats: [] }) });
   await t.filesLoad(false);
   assert.equal(t.S.F.msg, "서버 응답이 이상합니다");
   A.net.raw = null;
@@ -2532,11 +2573,11 @@ test("설정 — 저장 검사·켜고 끄기·연결 바꾸기·지우기·연�
   A.net.down = true;
   assert.equal(await t.testConnection(), "연결 안 됨 — 인터넷과 웹 앱 주소(배포 권한 ‘모든 사용자’)를 확인하세요");
   A.net.down = false;
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "busy" }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "busy" }) });
   assert.equal(await t.testConnection(), "서버가 바쁩니다 — 잠시 뒤 다시 시험하세요");
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "maint", message: "점검 중입니다 — 잠시 뒤 다시 됩니다" }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "maint", message: "점검 중입니다 — 잠시 뒤 다시 됩니다" }) });
   assert.equal(await t.testConnection(), "점검 중입니다 — 잠시 뒤 다시 됩니다");
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "bad", message: "요청 형식이 맞지 않습니다" }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "bad", message: "요청 형식이 맞지 않습니다" }) });
   assert.equal(await t.testConnection(), "서버가 받지 않았습니다 — 요청 형식이 맞지 않습니다");
   // 판이 다른 서버(옛 서버의 거절 포함)
   for (const o of [{ ok: false, error: "bad", message: "앱을 새로 고쳐 주세요(옛 판에서 온 요청입니다)" }, { proto: 2, ok: true, me: { id: "S01", name: "김사감" }, items: [] }]) {
@@ -2547,7 +2588,7 @@ test("설정 — 저장 검사·켜고 끄기·연결 바꾸기·지우기·연�
   assert.equal(await t.testConnection(), "서버 응답이 이상합니다 — 운영자에게 알려 주세요");
   // 켜진 연결의 코드가 막혔다고 나오면 받은 목록·이름을 바로 지움(감사실장 P3-13)
   assert.ok(A.S.me && A.S.cache && A.store.m.has(K.cache));
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "auth" }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "auth" }) });
   assert.equal(await t.testConnection(), "개인 코드를 확인하세요 — 코드가 틀렸거나 중지된 사감입니다");
   assert.deepEqual([A.S.me, A.S.cache, A.store.m.has(K.cache), A.S.authBlocked === A.S.cid], [null, null, false, true]);
   A.net.raw = null;
@@ -2940,7 +2981,7 @@ test("인증 실패 — 진행 중인 요청을 끊고, 먼저 보낸 목록 요
   assert.equal(lc.op, "list");
   // 그사이 파일 목록이 코드 막힘(auth)을 받음 — 붙잡힌 목록 요청은 끊음
   A.net.gate = null;
-  A.net.raw = req => req.op === "files" ? { status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "auth" }) } : null;
+  A.net.raw = req => req.op === "files" ? { status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "auth" }) } : null;
   await A.t.filesLoad(false);
   A.net.raw = null;
   assert.deepEqual([A.S.authBlocked !== "", A.S.me, A.S.cache, A.store.m.has(K.cache)], [true, null, null, false]);
@@ -3110,13 +3151,13 @@ test("공용 파일 — 응답을 잃은 뒤 분류가 없어져도 다시 누�
   const me = { id: s.staff[0].id, name: s.staff[0].name };
   doc.getElementById("ho-btn").click();
   await A.flush();
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: true, me, cats: ["양식"], items: [], next: "", oldCats: Array.from({ length: 50 }, (_, i) => "옛" + i), oldMore: true }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 4, ok: true, me, cats: ["양식"], items: [], next: "", oldCats: Array.from({ length: 50 }, (_, i) => "옛" + i), oldMore: true }) });
   t.showTab("file");
   await A.flush();
   A.net.raw = null;
   assert.deepEqual([t.S.F.old.length, t.S.F.oldMore], [50, true]);
   assert.ok(doc.allText().includes("옛 분류가 더 있습니다 — 나머지는 \"전체\"에서 찾으세요"));
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: true, me, cats: ["양식"], items: [], next: "", oldCats: ["옛0"] }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 4, ok: true, me, cats: ["양식"], items: [], next: "", oldCats: ["옛0"] }) });
   await t.filesLoad(false);
   A.net.raw = null;
   assert.equal(t.S.F.oldMore, false);
@@ -3140,7 +3181,7 @@ function boardOf(doc) {
 }
 const PROTO_TEXT = "앱을 새로 고쳐 주세요 — 서버 판이 바뀌었습니다(보낼 글은 그대로 남아 있습니다)";
 
-test("업무 보드 — 거르기(전체·나에게·미조치)·사람 칩(명단 밖 작성자는 그 밖 줄)·찾기·확인 현황(대기·중지)·긴급 미확인 먼저·카드 펼치기·조치 완료", async () => {
+test("업무 보드 — 거르기(전체·나에게·미조치)·사람 칩(명단 밖 작성자는 그 밖 줄)·찾기·확인 현황(대기·중지)·긴급 미확인 먼저·카드 펼치기·조치", async () => {
   const s = boot(["김사감", "이사감", ["박교사", "교사"], "최사감"]);
   const doc = toolbarDoc();
   const A = makeClient(s, { doc });
@@ -3177,7 +3218,8 @@ test("업무 보드 — 거르기(전체·나에게·미조치)·사람 칩(명�
   assert.match(line("이사감 사감 글", "ho-from"), /^이사감 → 사감 2명 · /);
   assert.match(line("급한 글", "ho-from"), /^이사감 → 김사감 · /);
   assert.match(line("내 글", "ho-from"), /^김사감 → 이사감 · /);
-  assert.deepEqual(["최사감 공지", "이사감 사감 글", "내 글"].map(t => line(t, "ho-acks")), ["확인 0/3 · 대기 3", "확인 0/2 · 대기 1 · 중지 1", "확인 0/1 · 대기 1"]);
+  // 조치 필요 글은 조치 수도(받는 사람마다)
+  assert.deepEqual(["최사감 공지", "이사감 사감 글", "내 글"].map(t => line(t, "ho-acks")), ["확인 0/3 · 대기 3", "확인 0/2 · 조치 0/2 · 대기 1 · 중지 1", "확인 0/1 · 대기 1"]);
   assert.deepEqual([line("급한 글", "ho-tags"), line("이사감 사감 글", "ho-tags")], ["긴급", "조치 필요"]);
   // 거르기
   doc.getElementById("ho-f-me").click();
@@ -3221,13 +3263,21 @@ test("업무 보드 — 거르기(전체·나에게·미조치)·사람 칩(명�
   await A.flush();
   assert.deepEqual(bodies(), ["내 글", "교사 글 순찰", "급한 글", "이사감 사감 글", "최사감 공지"]);
   assert.deepEqual([line("급한 글", "ho-acks"), doc.text("ho-f-me"), cardOf("급한 글").className], ["확인 1/1", "나에게 3", "ho-card urg"]);
-  // 조치 완료 — 메모를 받아 보냄, 미조치 수가 빠짐
-  A.env.prompt = () => "현장 확인함";
-  doc.buttons(cardOf("이사감 사감 글"), "조치 완료")[0].click();
+  // 조치 — [조치했어요]로 큰 칸을 열어 적고 보냄(확인도 함께). 받는 사람이 아직 남아 미조치 그대로, 내 [조치했어요]는 사라짐
+  doc.buttons(cardOf("이사감 사감 글"), "조치했어요")[0].click();
+  const memo = doc.getElementById("ho-act-memo");
+  assert.ok(memo, "조치 칸");
+  memo.value = "현장 확인함";
+  memo.fire("input");
+  assert.equal(doc.text("ho-act-n"), "6/200");
+  doc.buttons(cardOf("이사감 사감 글"), "조치 보내기")[0].click();
   await A.flush();
-  assert.equal(doc.text("ho-f-open"), "미조치");
-  assert.match(cardOf("이사감 사감 글").textContent, /조치 완료: 김사감/);
-  assert.equal(ackRows(s).filter(r => r[3] === "조치 완료" && r[1] === s.staff[0].id).map(r => r[5]).join(), "현장 확인함");
+  assert.ok(!doc.getElementById("ho-act-memo"), "보낸 뒤 칸을 닫음");
+  assert.equal(doc.text("ho-f-open"), "미조치 1");
+  assert.equal(line("이사감 사감 글", "ho-acks"), "확인 1/2 · 조치 1/2 · 중지 1");
+  assert.match(cardOf("이사감 사감 글").textContent, /현장 확인함/);
+  assert.equal(doc.buttons(cardOf("이사감 사감 글"), "조치했어요").length, 0);
+  assert.equal(s.sheet("확인").rowsOf(8).filter(r => r[3] === "조치 완료" && r[1] === s.staff[0].id).map(r => r[5]).join(), "현장 확인함");
 });
 
 test("팀원 줄 순서 — 팀원 판과 글 쓰기의 직접 고르기 모두 교사 → 사감 → 소속 없음, 팀원 판의 그 밖(명단 밖 작성자)은 맨 아래(12-05 사용자 요청)", async () => {
@@ -3355,7 +3405,7 @@ test("자주 쓰는 문장 — 분류를 누르면 문장 칩, 글 칸을 누른
   assert.equal(A.t.cancelCompose(), "");
   // 머리 띠 — 판이 다른 서버면 띠, 점검 중은 받은 시각 줄에 서버 문구, 다시 통하면 띠가 사라짐
   assert.equal(doc.text("ho-band"), "");
-  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "maint", message: "점검 중입니다 — 잠시 뒤 다시 됩니다" }) });
+  A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "maint", message: "점검 중입니다 — 잠시 뒤 다시 됩니다" }) });
   await A.ho.sync();
   assert.deepEqual([doc.text("ho-band"), doc.text("ho-stat").replace(/\d{2}:\d{2}/, "hh:mm")], ["", "마지막 받음 hh:mm — 점검 중입니다 — 잠시 뒤 다시 됩니다"]);
   A.net.raw = () => ({ status: 200, text: JSON.stringify({ proto: 2, ok: true, items: [] }) });
@@ -3544,7 +3594,7 @@ test("같은 연결 번호에 남은 다른 사람의 보낼 글 — 못 보낸 
   assert.equal(doc.buttons(ib, "다시 쓰기").length, 0);
 });
 
-test("확인·조치 완료 단추 — 판 3은 받는 사람만(조치 완료는 작성자도), 전체 글을 올린 뒤 온 팀원은 보기만", async () => {
+test("확인·조치·끝내기 단추 — 확인·조치는 받는 사람만, 끝내기는 작성자만, 전체 글을 올린 뒤 온 팀원은 보기만", async () => {
   const s = boot(["김사감", "이사감", "박사감"]);
   const B = makeClient(s);
   await B.connect(s.staff[1].code);
@@ -3559,11 +3609,25 @@ test("확인·조치 완료 단추 — 판 3은 받는 사람만(조치 완료�
     doc.getElementById("ho-btn").click();
     await X.flush();
     const c = boardOf(doc).cardOf("전체 조치 글");
-    return ["확인했어요", "조치 완료"].map(t => doc.buttons(c, t).length);
+    return ["확인했어요", "조치했어요", "끝내기"].map(t => doc.buttons(c, t).length);
   };
-  assert.deepEqual(await acts(late), [0, 0], "받는 사람이 아니면 단추 없음");
-  assert.deepEqual(await acts(s.staff[2].code), [1, 1], "받는 사람");
-  assert.deepEqual(await acts(s.staff[1].code), [0, 1], "작성자는 조치 완료만");
+  assert.deepEqual(await acts(late), [0, 0, 0], "받는 사람이 아니면 단추 없음");
+  assert.deepEqual(await acts(s.staff[2].code), [1, 1, 0], "받는 사람");
+  assert.deepEqual(await acts(s.staff[1].code), [0, 0, 1], "작성자는 끝내기만");
+  // 박사감이 조치하면 박사감의 [조치했어요]는 사라지고 김사감은 그대로, 모두 조치하면 끝남 — 단추 없음
+  const P2 = makeClient(s);
+  await P2.connect(s.staff[2].code);
+  P2.t.openAct(s.sheet("인계").rowsOf(1)[0][0], "act");
+  P2.t.setActMemo("박사감 조치");
+  assert.equal(await P2.t.sendAct(), "");
+  assert.deepEqual(await acts(s.staff[2].code), [0, 0, 0], "조치한 받는 사람(확인도 함께 됨)");
+  assert.deepEqual(await acts(s.staff[0].code), [1, 1, 0], "아직 조치하지 않은 받는 사람");
+  const K2 = makeClient(s);
+  await K2.connect(s.staff[0].code);
+  K2.t.openAct(s.sheet("인계").rowsOf(1)[0][0], "act");
+  K2.t.setActMemo("김사감 조치");
+  assert.equal(await K2.t.sendAct(), "");
+  assert.deepEqual(await acts(s.staff[1].code), [0, 0, 0], "모두 조치해 끝난 글 — 작성자도 끝내기 없음");
 });
 
 test("인증이 막히면 다른 탭도 멈춤 — 막힌 연결 번호를 적어 두어 알림을 받은 탭·새로 연 탭은 받아 둔 목록을 열지 않고, 다시 통하면 표시를 지움", async () => {
@@ -4114,17 +4178,17 @@ test("옛 판(v2) 글이 못 보낸 글이 가득 차 원본에 남으면 — �
   await A.ho.sync();
   doc.getElementById("ho-btn").click();
   await A.flush();
-  assert.match(doc.text("ho-in-body"), /옛 판 글 2건이 더 있습니다 — 하나를 버리면 옮깁니다/);
+  assert.match(doc.text("ho-in-body"), /옛 판에서 옮기지 못한 것[(]글·조치·확인·삭제[)] 2건이 더 있습니다 — 못 보낸 것을 하나 버리면 옮깁니다/);
   assert.equal(await A.t.dropFailed(full[0].id, full[0].at), true);
   A.t.renderInbox();
-  assert.match(doc.text("ho-in-body"), /옛 판 글 1건이 더 있습니다/);
+  assert.match(doc.text("ho-in-body"), /옛 판에서 옮기지 못한 것[(]글·조치·확인·삭제[)] 1건이 더 있습니다/);
   assert.ok(A.t.readFailed2().some(e => e.id === id20("left1")));
   // 다른 창이 자리를 냄(저장소에서 바로 지움) — 다음 동기화에 옮기고 줄이 사라짐
   st.set(K.failed2, JSON.stringify(A.t.readFailed2().filter(e => e.id !== full[1].id)));
   await A.ho.sync();
   A.t.renderInbox();
   assert.equal(st.m.has(K.outbox2), false);
-  assert.doesNotMatch(doc.text("ho-in-body"), /옛 판 글/);
+  assert.doesNotMatch(doc.text("ho-in-body"), /옛 판에서 옮기지 못한 것/);
   assert.ok(A.t.readFailed2().some(e => e.id === id20("left2")));
 });
 
@@ -4165,10 +4229,10 @@ test("올린 글로 미조치가 한도(150)를 넘으면 — 받아 둔 목록�
   await A.connect(s.staff[0].code);
   const old = Array.from({ length: LIM.openMax }, (_, i) => ({ id: id20("open" + i), at: stamp(NOW - (i + 1) * 60000), date: "2026-11-25", time: "09:00", place: "",
     sid: s.staff[1].id, name: "이사감", body: "미조치 " + i, v: 3, bad: false, scope: "사감", urgent: false, need: true,
-    to: [{ id: s.staff[0].id, name: "김사감", on: true }], adds: [], acks: [], done: null }));
+    to: [{ id: s.staff[0].id, name: "김사감", on: true }], adds: [], acks: [], dones: [], close: null }));
   A.S.cache.items = old;
   A.S.cache.openMore = false;
-  A.net.raw = req => (req.op === "list" ? { status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "busy" }) } : null);
+  A.net.raw = req => (req.op === "list" ? { status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "busy" }) } : null);
   await A.post("새 조치 필요 글", { need: true });
   await A.ho.sync();
   assert.equal(A.S.cache.openMore, true);
@@ -4180,15 +4244,15 @@ test("올린 글로 미조치가 한도(150)를 넘으면 — 받아 둔 목록�
   assert.equal(A.S.cache.openMore, false);
 });
 
-test("올리기·조치 완료 응답 — 확정 기록이 빠지면 보낼 목록에 남기고 다시, 지워진 글(gone)이면 화면에 만들어 넣지 않고 받아 둔 목록에서도 뺌(감사실장 final 2차)", async () => {
+test("올리기·조치 응답 — 확정 기록이 빠지면 남기고 다시, 지워진 글(gone)이면 화면에 만들어 넣지 않고 받아 둔 목록에서도 뺌(감사실장 final 2차)", async () => {
   const s = boot();
   const A = makeClient(s), B = makeClient(s);
   await A.connect(s.staff[0].code);
   await B.connect(s.staff[1].code);
   const me = { id: s.staff[0].id, name: "김사감", team: "사감" };
-  const busy = { status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "busy" }) };
+  const busy = { status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "busy" }) };
   // (1) 확정 기록 없는 성공 응답 — 받지 않고 남김
-  A.net.raw = req => (req.op === "post" ? { status: 200, text: JSON.stringify({ proto: 3, ok: true, me }) } : null);
+  A.net.raw = req => (req.op === "post" ? { status: 200, text: JSON.stringify({ proto: 4, ok: true, me }) } : null);
   const id = await A.post("응답 모양 시험");
   await A.ho.sync();
   assert.deepEqual(A.t.peekOutbox().map(x => x.id), [id]);
@@ -4213,20 +4277,27 @@ test("올리기·조치 완료 응답 — 확정 기록이 빠지면 보낼 목�
   assert.equal(A.S.cache.items.some(i => i.id === id2), false);
   assert.equal(A.t.view().some(i => i.id === id2), false);
   A.net.raw = null;
-  // (3) 조치 완료 — 확정 기록이 빠지면 남기고, 지워진 글이면 받아 둔 목록에서 뺌
+  // (3) 조치 — 항목 없는 성공 응답은 받지 않고 입력을 남김(다시 누르면 같은 요청 번호), 지워진 글(gone)이면 받아 둔 목록에서 빼되 입력은 남기고 알림(규칙 z)
   const id3 = await B.post("조치할 글", { need: true });
   await A.ho.sync();
-  A.net.raw = req => (req.op === "ack" ? { status: 200, text: JSON.stringify({ proto: 3, ok: true, me }) } : req.op === "list" ? busy : null);
-  assert.equal(await A.t.ack(id3, "done", "처리함"), "");
-  await A.ho.sync();
-  assert.deepEqual(A.t.peekOutbox().map(x => x.oid), ["a:" + id3 + ":done"]);
-  A.net.raw = req => (req.op === "list" ? busy : null);
+  A.net.raw = req => (req.op === "act" ? { status: 200, text: JSON.stringify({ proto: 4, ok: true, me }) } : null);
+  A.t.openAct(id3, "act");
+  A.t.setActMemo("처리함");
+  assert.equal(await A.t.sendAct(), "보내지 못했습니다 — 잠시 뒤 다시 누르세요");
+  const rq1 = A.net.calls.at(-1).req.data.req;
+  assert.deepEqual([A.S.act.memo, A.S.act.req, A.S.act.busy], ["처리함", rq1, false]);
+  A.net.raw = null;
   assert.equal(await B.t.withdraw(id3), "");
   await B.ho.sync();
-  await A.ho.sync();
-  assert.equal(A.t.peekOutbox().length, 0);
-  assert.equal(A.S.cache.items.some(i => i.id === id3), false);
+  assert.equal(await A.t.sendAct(), "지워진 글이라 적지 않았습니다 — 적은 내용은 [닫기]로 정리하세요");
+  assert.equal(A.net.calls.at(-1).req.data.req, rq1, "같은 입력이면 같은 요청 번호");
+  assert.deepEqual([A.S.act.memo, A.S.act.msg, A.S.cache.items.some(i => i.id === id3), A.t.view().some(i => i.id === id3)],
+    ["처리함", "지워진 글이라 적지 않았습니다 — 적은 내용은 [닫기]로 정리하세요", false, false]);
+  A.answers.push(true);
+  A.t.closeAct();
+  assert.equal(A.S.act, null);
   assert.equal(ackRows(s).some(r => r[0] === id3), false);
+  assert.equal(A.t.peekOutbox().length, 0, "조치는 보낼 목록을 쓰지 않음");
 });
 
 test("받는 사람 더하기 — 그사이 지워진 글이면 더했다고 하지 않고 카드를 뺌, 코드 주인이 바뀌었으면 서버가 더하지 않음(감사실장 final 2차)", async () => {
@@ -4447,7 +4518,7 @@ test("who 거절 — 그 항목에서 멈추고(뒤 항목도 안 보냄) 목록
   const p2 = await A.post("둘째 글");
   A.net.down = false;
   let once = false;
-  A.net.raw = req => (req.op === "post" && !once ? (once = true, { status: 200, text: JSON.stringify({ proto: 3, ok: false, error: "who", message: "개인 코드의 주인이 바뀌었습니다 — 목록을 다시 받습니다" }) }) : null);
+  A.net.raw = req => (req.op === "post" && !once ? (once = true, { status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "who", message: "개인 코드의 주인이 바뀌었습니다 — 목록을 다시 받습니다" }) }) : null);
   const n0 = A.net.calls.length;
   await A.ho.sync();
   await A.flush(20);
@@ -4505,11 +4576,11 @@ test("옛 판(v2) 글을 아직 옮기지 못했으면(다른 창이 보낼 목�
   await A.flush(20);
   doc.getElementById("ho-btn").click();
   await A.flush();
-  assert.match(doc.text("ho-in-body"), /옛 판 글 1건이 더 있습니다/);
+  assert.match(doc.text("ho-in-body"), /옛 판에서 옮기지 못한 것[(]글·조치·확인·삭제[)] 1건이 더 있습니다/);
   rel();
   await settle(A);
   A.t.renderInbox();
-  assert.doesNotMatch(doc.text("ho-in-body"), /옛 판 글/);
+  assert.doesNotMatch(doc.text("ho-in-body"), /옛 판에서 옮기지 못한 것/);
 });
 
 test("받는 사람 더하기 — 성공 응답에 글도 '지워진 글' 표시도 없으면 성공으로 보지 않음(패널에 남고 받아 둔 글은 그대로)(감사 지적 #31)", async () => {
@@ -4521,9 +4592,1053 @@ test("받는 사람 더하기 — 성공 응답에 글도 '지워진 글' 표시
   A.t.openAdd(id);
   A.t.toggleAdd(s.staff[2].id);
   const me = { ...A.S.me };
-  A.net.raw = req => (req.op === "addto" ? { status: 200, text: JSON.stringify({ proto: 3, ok: true, me }) } : null);
+  A.net.raw = req => (req.op === "addto" ? { status: 200, text: JSON.stringify({ proto: 4, ok: true, me }) } : null);
   assert.equal(await A.t.addTo(), "보내지 못했습니다 — 잠시 뒤 다시 누르세요");
   assert.ok(A.S.add);
   assert.ok(A.S.cache.items.some(i => i && i.id === id && i.body === "더할 글"));
   assert.ok(!A.log.notify.includes("받는 사람을 더했습니다"));
+});
+
+// ── 조치·끝내기(판 4) ───────────────────────────────────────
+
+test("조치 칸 — 받는 사람·글·연결에 묶임, 내용 1~200자, 같은 입력은 같은 요청 번호·바뀌면 새 번호, closed·conflict는 지금 글로 바꾸고 입력을 남김", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s), B = makeClient(s), C = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  await C.connect(s.staff[2].code);
+  const id = await A.post("조치 칸 시험", { scope: "사감", need: true });
+  await B.ho.sync();
+  await C.ho.sync();
+  // 모양이 틀린 번호·종류는 열지 않음
+  B.t.openAct("x", "act");
+  B.t.openAct(id, "done");
+  assert.equal(B.S.act, null);
+  B.t.openAct(id, "act");
+  assert.deepEqual([B.S.act.id, B.S.act.kind, B.S.act.cid, B.S.act.sid, B.S.act.memo, B.S.act.photos, B.S.act.req], [id, "act", B.S.cid, s.staff[1].id, "", [], ""]);
+  assert.ok(B.S.exp.has(id), "카드를 펼침");
+  // 내용 검사 — 보내지 않음
+  B.t.setActMemo("   ");
+  assert.equal(await B.t.sendAct(), "조치 내용을 1~200자로 적어 주세요");
+  B.t.setActMemo("가".repeat(201));
+  assert.equal(await B.t.sendAct(), "조치 내용을 1~200자로 적어 주세요");
+  assert.equal(B.net.calls.filter(c => c.op === "act").length, 0);
+  // 응답을 잃음 — 입력·요청 번호 그대로, 다시 누르면 같은 번호(서버에는 한 건)
+  B.t.setActMemo("  창문 닫음  ");
+  B.net.drop = 1;
+  assert.equal(await B.t.sendAct(), "보내지 못했습니다 — 연결을 확인하고 다시 누르세요(적은 내용은 그대로 있습니다)");
+  const rq = B.S.act.req;
+  assert.match(rq, ID20);
+  assert.equal(B.S.act.memo, "  창문 닫음  ");
+  assert.equal(await B.t.sendAct(), "");
+  assert.deepEqual(B.net.calls.filter(c => c.op === "act").map(c => [c.req.data.req, c.req.data.memo, c.req.who]), [[rq, "창문 닫음", s.staff[1].id], [rq, "창문 닫음", s.staff[1].id]]);
+  assert.equal(s.sheet("확인").rowsOf(8).filter(r => r[3] === "조치 완료").length, 1);
+  assert.equal(B.S.act, null);
+  assert.deepEqual(B.S.cache.items.find(x => x.id === id).dones.map(d => d.memo), ["창문 닫음"]);
+  assert.ok(B.log.notify.includes("조치를 적었습니다"));
+  // 박사감 — 서버가 바빠 실패한 뒤 내용을 고치면 새 요청 번호
+  C.t.openAct(id, "act");
+  C.t.setActMemo("첫 내용");
+  s.lock.ok = false;
+  assert.equal(await C.t.sendAct(), "서버가 바쁩니다 — 잠시 뒤 다시 보냅니다");
+  s.lock.ok = true;
+  const r1 = C.S.act.req;
+  C.t.setActMemo("고친 내용");
+  // 그사이 작성자가 끝냄 — closed, 받아 둔 글이 지금 글로 바뀌고 입력은 남음
+  await A.ho.sync();
+  A.t.openAct(id, "close");
+  A.t.setActMemo("마무리");
+  assert.equal(await A.t.sendAct(), "");
+  assert.ok(A.log.notify.includes("글을 끝냈습니다"));
+  assert.equal(await C.t.sendAct(), "작성자가 끝낸 글입니다");
+  assert.notEqual(C.S.act.req, r1, "입력이 바뀌면 새 요청 번호");
+  assert.deepEqual([C.S.act.memo, C.S.act.msg], ["고친 내용", "작성자가 끝낸 글입니다"]);
+  assert.equal(C.S.cache.items.find(x => x.id === id).close.memo, "마무리", "응답의 지금 글로 바꿈");
+  // 닫기 — 적던 내용이 있으면 묻고, 아니요면 그대로
+  C.answers.push(false);
+  C.t.closeAct();
+  assert.ok(C.S.act);
+  C.answers.push(true);
+  C.t.closeAct();
+  assert.equal(C.S.act, null);
+  // 작성자의 다른 끝내기 — conflict, 입력을 남김
+  A.t.openAct(id, "close");
+  A.t.setActMemo("다른 마무리");
+  assert.equal(await A.t.sendAct(), "이미 끝낸 글입니다");
+  assert.equal(A.S.act.memo, "다른 마무리");
+  assert.equal(s.sheet("확인").rowsOf(8).filter(r => r[3] === "끝냄").length, 1);
+  // 다른 글을 열면 적던 내용을 버릴지 물음
+  const id2 = await A.post("두 번째 글", { scope: "사감", need: true });
+  A.answers.push(false);
+  A.t.openAct(id2, "close");
+  assert.equal(A.S.act.id, id);
+  A.answers.push(true);
+  A.t.openAct(id2, "close");
+  assert.deepEqual([A.S.act.id, A.S.act.memo], [id2, ""]);
+});
+
+test("조치 사진 — 줄인 JPEG만·3장까지·같은 사진은 한 번·빼면 임시 주소 지움, 사진과 함께 보냄, 작성자가 받아 보기·다음·닫기, 끄면 모두 지움", async () => {
+  const s = boot(["김사감", "이사감"]);
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("사진 조치 시험", { scope: "사감", need: true });
+  await B.ho.sync();
+  const jpg = (n, f) => { const b = new Uint8Array(n).fill(f); b[0] = 255; b[1] = 216; b[2] = 255; return b; };
+  const pic = b => ({ name: "p.jpg", shrink: () => Promise.resolve(b) });
+  // 끝내기 칸에는 사진을 붙이지 않음
+  A.t.openAct(id, "close");
+  assert.equal(await A.t.addPhotos([pic(jpg(10, 1))]), "");
+  assert.deepEqual(A.S.act.photos, []);
+  A.t.closeAct();
+  B.t.openAct(id, "act");
+  // 줄이지 못함(null)·JPEG 아님·1.5MB 넘음·줄이다 오류는 빼고 알림
+  const png = new Uint8Array([137, 80, 78, 71, 1, 2]);
+  assert.equal(await B.t.addPhotos([pic(null), pic(png), pic(jpg(LIM.photo + 1, 2)), { shrink: () => Promise.reject(new Error("x")) }]), "줄이지 못한 사진이 있습니다 — 다른 사진을 골라 주세요");
+  assert.deepEqual(B.S.act.photos, []);
+  const p1 = jpg(30, 1), p2 = jpg(31, 2), p3 = jpg(32, 3), p4 = jpg(33, 4);
+  assert.equal(await B.t.addPhotos([pic(p1), pic(p1), pic(p2)]), "");
+  assert.deepEqual(B.S.act.photos.map(p => p.size), [30, 31], "같은 사진은 한 번");
+  assert.equal(await B.t.addPhotos([pic(p3), pic(p4)]), "사진은 3장까지입니다");
+  assert.deepEqual(B.S.act.photos.map(p => p.size), [30, 31, 32]);
+  // 빼기 — 임시 주소를 지움
+  const u2 = B.S.act.photos[1].url;
+  B.t.dropPhoto(1);
+  assert.deepEqual([B.S.act.photos.map(p => p.size), B.log.dropped.includes(u2)], [[30, 32], true]);
+  // 사진 바이트는 저장소 어디에도 남기지 않음
+  assert.ok(![...B.store.m.values()].some(v => v.includes(Buffer.from(p1).toString("base64"))));
+  B.t.setActMemo("사진 두 장");
+  assert.equal(await B.t.sendAct(), "");
+  const c = B.net.calls.find(x => x.op === "act");
+  assert.deepEqual(c.req.data.photos, [{ size: 30, sha: sha(p1) }, { size: 32, sha: sha(p3) }]);
+  assert.equal(c.rest, Buffer.from(p1).toString("base64") + "." + Buffer.from(p3).toString("base64"));
+  assert.equal(B.S.act, null);
+  assert.ok(B.log.urls.length === 3 && B.log.urls.every(u => B.log.dropped.includes(u)), "보낸 뒤 임시 주소를 모두 지움");
+  const ph = B.S.cache.items.find(x => x.id === id).dones[0].ph;
+  assert.deepEqual(ph.map(f => Buffer.from(s.drive.files.get(f).bytes)), [Buffer.from(p1), Buffer.from(p3)]);
+  // 작성자가 받아 봄 — 한 장씩, 다음으로 가면 앞의 주소를 지움, 닫기
+  await A.ho.sync();
+  assert.equal(await A.t.viewPhoto(id, s.staff[1].id, 0), "");
+  const g = A.net.calls.at(-1);
+  assert.deepEqual([g.op, g.req.data], ["photo_get", { id, fid: ph[0] }]);
+  const v1 = A.S.view.url;
+  assert.match(v1, /^blob:photo-\d+-30$/);
+  assert.equal(await A.t.loadPhoto(id, s.staff[1].id, ph, 1), "");
+  assert.match(A.S.view.url, /-32$/);
+  assert.ok(A.log.dropped.includes(v1));
+  const v2 = A.S.view.url;
+  A.t.closeView();
+  assert.deepEqual([A.S.view, A.log.dropped.includes(v2)], [null, true]);
+  // 받은 사진이 이상하면(JPEG 아님·크기 다름) 보여 주지 않음
+  for (const body of [{ size: 4, b64: Buffer.from([1, 2, 3, 4]).toString("base64") }, { size: 31, b64: Buffer.from(p1).toString("base64") }]) {
+    A.net.raw = req => (req.op === "photo_get" ? { status: 200, text: JSON.stringify({ proto: 4, ok: true, me: A.S.me, ...body }) } : null);
+    assert.equal(await A.t.viewPhoto(id, s.staff[1].id, 0), "받은 사진이 이상합니다 — 다시 누르세요");
+    assert.equal(A.S.view.url, "");
+  }
+  A.net.raw = null;
+  // 서버가 거절 — 서버 문구 그대로
+  assert.equal(await A.t.loadPhoto(id, s.staff[1].id, ["drv99999999XyZ"], 0), "사진이 없습니다");
+  // 끄면 조치 칸·사진 보기 모두 지움
+  assert.equal(await A.t.viewPhoto(id, s.staff[1].id, 0), "");
+  const v3 = A.S.view.url;
+  A.t.openAct(id, "close");
+  A.t.setEnabled(false);
+  assert.deepEqual([A.S.act, A.S.view, A.log.dropped.includes(v3)], [null, null, true]);
+});
+
+test("판 4 전에 보낼 목록에 남은 조치 완료 — 보내지 않고 못 보낸 글로(내용 그대로), 조치 칸을 열면 채우고, 조치가 올라가면 지움", async () => {
+  const s = boot(["김사감", "이사감"]);
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("옛 조치 완료", { scope: "사감", need: true });
+  await B.ho.sync();
+  // 판 3 앱이 남긴 항목(같은 연결·같은 사감)
+  const old = ox("ack", id, { kind: "done", cf: B.S.cid, me: s.staff[1].id, sv: SV1 });
+  old.data.memo = "  옛 판에서 적은 내용  ";
+  B.store.m.set(K.outbox, JSON.stringify([old]));
+  await B.ho.sync();
+  assert.equal(B.net.calls.filter(c => c.op === "ack" || c.op === "act").length, 0, "보내지 않음");
+  assert.equal(B.t.peekOutbox().length, 0);
+  assert.deepEqual(B.t.readFailed2().map(e => [e.op, e.kind, e.id, e.memo, e.msg]), [["ack", "done", id, "옛 판에서 적은 내용", "조치 방식이 바뀌었습니다 — 카드에서 다시 보내 주세요"]]);
+  assert.ok(B.log.notify.includes(REJECTED));
+  // 조치 칸을 열면 그 내용을 채움
+  B.t.openAct(id, "act");
+  assert.deepEqual([B.S.act.memo, B.S.act.msg], ["옛 판에서 적은 내용", "보내지 못했던 내용을 채웠습니다 — 확인하고 보내 주세요"]);
+  assert.equal(await B.t.sendAct(), "");
+  await B.flush();
+  assert.deepEqual(B.t.readFailed2(), []);
+  assert.equal(s.sheet("확인").rowsOf(8).find(r => r[3] === "조치 완료")[5], "옛 판에서 적은 내용");
+});
+
+test("목록을 받는 사이 조치가 성공하면 그 목록은 버리고 다시 받음 — 받아 둔 목록에서 조치가 사라지지 않음", async () => {
+  const s = boot(["김사감", "이사감"]);
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("경합 시험", { scope: "사감", need: true });
+  await B.ho.sync();
+  B.t.openAct(id, "act");
+  B.t.setActMemo("경합 조치");
+  // 조치 전에 만든 목록 응답을 붙잡아 둠
+  const gate = deferred();
+  B.net.raw = req => (req.op === "list" ? { status: 200, text: s.callRaw(JSON.stringify(req)) } : null);
+  B.net.gate = gate;
+  const lists = () => B.net.calls.filter(c => c.op === "list").length;
+  const n0 = lists();
+  const p = B.ho.sync();
+  await B.flush();
+  B.net.raw = null;
+  B.net.gate = null;
+  assert.equal(await B.t.sendAct(), "");
+  assert.equal(B.S.cache.items.find(x => x.id === id).dones.length, 1);
+  gate.resolve();
+  await p;
+  await B.flush();
+  assert.equal(lists(), n0 + 2, "앞의 목록은 버리고 한 번 더 받음");
+  assert.deepEqual(B.S.cache.items.find(x => x.id === id).dones.map(d => d.memo), ["경합 조치"]);
+  assert.deepEqual(B.store.json(K.cache).items.find(x => x.id === id).dones.map(d => d.memo), ["경합 조치"]);
+});
+
+test("켤 때 옛 받아 둔 목록(v1·v2)을 지움 — 판 4 목록(v3)만 씀", async () => {
+  const s = boot();
+  const st = memStore({ [K.cache1]: "{}", [K.cache2]: "{}" });
+  const A = makeClient(s, { store: st });
+  await A.connect(s.staff[0].code);
+  assert.deepEqual([st.m.has(K.cache1), st.m.has(K.cache2), st.m.has(K.cache)], [false, false, true]);
+  assert.equal(K.cache, "handover_cache_v3");
+});
+
+// ── 결함 되살리기에서 놓친 겹친 방어선(12-10) ─────────────────
+const jpgU = (n, f = 3) => { const b = new Uint8Array(n).fill(f); b[0] = 255; b[1] = 216; b[2] = 255; return b; };
+const picOf = b => ({ shrink: () => Promise.resolve(b) });
+
+test("조치 칸은 연 연결·사람에 묶임 — 다르면 보내지 않음, who 응답·코드 주인 바뀜이면 지움(사진 임시 주소도), 인증 실패는 숨겼다가 같은 사람이면 그대로(설계 1)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("묶임 시험", { scope: "사감", need: true });
+  await B.ho.sync();
+  const open = async () => {
+    B.t.openAct(id, "act");
+    B.t.setActMemo("묶임");
+    assert.equal(await B.t.addPhotos([picOf(jpgU(20))]), "");
+    return B.S.act;
+  };
+  const acts = () => B.net.calls.filter(c => c.op === "act").length;
+  // 다른 연결·다른 사람의 칸 — 보내지 않음
+  for (const k of ["cid", "sid"]) {
+    const a = await open();
+    const was = a[k];
+    a[k] = "X" + was;
+    assert.equal(await B.t.sendAct(), "", k);
+    assert.equal(acts(), 0, k);
+    a[k] = was;
+    B.answers.push(true);
+    B.t.closeAct();
+    assert.equal(B.S.act, null, k);
+  }
+  // who — 코드 주인이 바뀜: 입력을 버림
+  let a = await open();
+  B.net.raw = r => (r.op === "act" ? { status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "who", message: "개인 코드의 주인이 바뀌었습니다" }) } : null);
+  assert.equal(await B.t.sendAct(), "개인 코드의 주인이 바뀌었습니다");
+  B.net.raw = null;
+  assert.deepEqual([B.S.act, B.log.dropped.includes(a.photos[0].url)], [null, true]);
+  await B.flush();
+  // 인증 실패 — 칸을 지우지 않음(사람이 확인되지 않아 숨김, 보내지 않음), 같은 사람으로 다시 통하면 적던 내용·사진 그대로
+  a = await open();
+  setSt(s, 1, "중지");
+  await B.ho.sync();
+  assert.deepEqual([B.S.act === a, B.t.actOk(a), B.log.dropped.includes(a.photos[0].url)], [true, false, false]);
+  const n0 = acts();
+  assert.equal(await B.t.sendAct(), WAIT_ME);
+  assert.equal(acts(), n0, "숨긴 칸은 보내지 않음");
+  setSt(s, 1, "사용");
+  await B.ho.sync();
+  assert.equal(B.S.me.id, s.staff[1].id);
+  assert.deepEqual([B.S.act === a, B.t.actOk(a), a.memo, a.photos.length], [true, true, "묶임", 1]);
+  B.answers.push(true);
+  B.t.closeAct();
+  assert.deepEqual([B.S.act, B.log.dropped.includes(a.photos[0].url)], [null, true]);
+  // 같은 코드의 주인이 바뀜(운영자가 코드를 다른 줄로 옮김) — 칸을 지움
+  a = await open();
+  const x1 = s.staff[1], x2 = s.staff[2];
+  s.sheet("사감").put(3, [x1.id, x1.name, "", "사용", x1.made, x1.team]);
+  s.sheet("사감").put(4, [x2.id, x2.name, x1.code, "사용", x2.made, x2.team]);
+  await B.ho.sync();
+  assert.deepEqual([B.S.act, B.log.dropped.includes(a.photos[0].url)], [null, true]);
+});
+
+test("조치 보내기 — 사진이 있으면 파일용 긴 대기 시간(없으면 보통), 끝내기에는 사진을 싣지 않음, 다른 글 항목의 성공 응답은 받지 않음", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("대기 시험", { scope: "사감", need: true });
+  const other = await A.post("다른 글", { scope: "사감", need: true });
+  await B.ho.sync();
+  const NET = "보내지 못했습니다 — 연결을 확인하고 다시 누르세요(적은 내용은 그대로 있습니다)";
+  // 사진 있는 조치 — 보통 대기 시간이 지나도 끊지 않고, 파일 대기 시간에 끊음
+  B.t.openAct(id, "act");
+  B.t.setActMemo("사진 조치");
+  assert.equal(await B.t.addPhotos([picOf(jpgU(20))]), "");
+  B.net.hang = true;
+  let p = B.t.sendAct();
+  await B.tick(LIM.timeout + 1000);
+  assert.equal(B.S.act.busy, true, "보통 대기 시간에는 아직 기다림");
+  await B.tick(LIM.fileTimeout);
+  assert.equal(await p, NET);
+  // 사진을 빼면 보통 대기 시간에 끊음
+  B.t.dropPhoto(0);
+  p = B.t.sendAct();
+  await B.tick(LIM.timeout + 1000);
+  assert.equal(await p, NET);
+  B.net.hang = false;
+  // 다른 글 항목을 실은 성공 응답 — 받지 않고 입력을 남김
+  const me = { id: s.staff[1].id, name: "이사감", team: "사감" };
+  const wrong = s.call({ op: "list", code: s.staff[1].code, data: {} }).items.find(x => x.id === other);
+  assert.ok(P.itemOk(wrong));
+  B.net.raw = r => (r.op === "act" ? { status: 200, text: JSON.stringify({ proto: 4, ok: true, me, item: wrong }) } : null);
+  assert.equal(await B.t.sendAct(), "보내지 못했습니다 — 잠시 뒤 다시 누르세요");
+  B.net.raw = null;
+  assert.equal(B.S.act.memo, "사진 조치");
+  assert.equal(B.S.cache.items.find(x => x.id === other).dones.length, 0);
+  // 끝내기 — 칸에 사진이 들어 있어도 싣지 않음
+  await A.ho.sync();
+  A.t.openAct(id, "close");
+  A.S.act.photos.push({ size: 20, sha: "a".repeat(64), b64: Buffer.from(jpgU(20)).toString("base64"), url: "" });
+  A.t.setActMemo("마무리");
+  assert.equal(await A.t.sendAct(), "");
+  const c = A.net.calls.filter(x => x.op === "close").at(-1);
+  assert.deepEqual([c.req.data.photos, c.rest], [undefined, null]);
+});
+
+test("옛 조치 완료 내용은 그 글의 조치 칸에만 채움, 저장된 연결로 켤 때도 옛 받아 둔 목록(v2)을 지움", async () => {
+  const s = boot(["김사감", "이사감"]);
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("첫 글", { scope: "사감", need: true });
+  const id2 = await A.post("둘째 글", { scope: "사감", need: true });
+  await B.ho.sync();
+  const old = ox("ack", id, { kind: "done", cf: B.S.cid, me: s.staff[1].id, sv: SV1 });
+  old.data.memo = "첫 글 조치";
+  B.store.m.set(K.outbox, JSON.stringify([old]));
+  await B.ho.sync();
+  B.t.openAct(id2, "act");
+  assert.equal(B.S.act.memo, "", "다른 글 칸은 비어 있음");
+  B.t.openAct(id, "act");
+  assert.equal(B.S.act.memo, "첫 글 조치");
+  // 저장된 연결로 새 창을 켬 — 옛 v2 목록을 지움
+  B.store.m.set(K.cache2, "{}");
+  const T2 = makeClient(s, { store: B.store });
+  T2.ho.start();
+  await T2.flush();
+  assert.equal(B.store.m.has(K.cache2), false);
+});
+
+test("카드 — 접힌 카드에 가장 최근 조치 한 줄, 조치 수는 받는 사람 것만, [사진 보기]는 그 사람의 사진", async () => {
+  const s = boot(["김사감", "이사감", "박사감", "최사감"]);
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  const B = makeClient(s), C = makeClient(s);
+  await B.connect(s.staff[1].code);
+  await C.connect(s.staff[2].code);
+  const id = await A.post("카드 시험", { scope: "사감", need: true });
+  await B.ho.sync();
+  await C.ho.sync();
+  for (const [X, memo, n] of [[B, "이사감 조치", 20], [C, "박사감 조치", 30]]) {
+    X.t.openAct(id, "act");
+    X.t.setActMemo(memo);
+    assert.equal(await X.t.addPhotos([picOf(jpgU(n, n))]), "");
+    assert.equal(await X.t.sendAct(), "");
+    s.clock.now += 60e3;
+  }
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  const { cardOf } = boardOf(doc);
+  const lines = () => doc.byClass(cardOf("카드 시험"), "ho-acks").map(e => e.textContent);
+  assert.equal(lines()[0], "확인 2/3 · 조치 2/3 · 대기 1");
+  assert.match(lines()[1], /^조치: 박사감 .+ — 박사감 조치$/);
+  // 받는 사람이 아닌 사람의 조치가 섞여 와도 조치 수에 넣지 않음
+  const it = A.S.cache.items.find(x => x.id === id);
+  it.dones.push({ sid: "S09", name: "밖사람", at: it.dones[0].at, memo: "x", ph: [] });
+  A.t.renderInbox();
+  assert.equal(lines()[0], "확인 2/3 · 조치 2/3 · 대기 1");
+  it.dones.pop();
+  // 박사감의 [사진 보기] — 박사감 조치의 사진 번호로 받음
+  const cph = it.dones.find(d => d.sid === s.staff[2].id).ph;
+  assert.equal(await A.t.viewPhoto(id, s.staff[2].id, 0), "");
+  assert.deepEqual(A.net.calls.at(-1).req.data, { id, fid: cph[0] });
+  assert.match(A.S.view.url, /-30$/);
+});
+
+// ── 제미나이 코드 검토 지적(12-10) ─────────────────────────
+test("사진 보기 — 보드 ✕·다른 길로 닫힌 보드·카드 접기·공용 파일 탭·거르기·다른 사진을 누르면 받던 요청을 끊고 지움, 닫힌 보드엔 사진이 남지 않음", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  const B = makeClient(s);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("사진 보기 시험", { scope: "사감", need: true });
+  await B.ho.sync();
+  B.t.openAct(id, "act");
+  B.t.setActMemo("사진 두 장");
+  assert.equal(await B.t.addPhotos([picOf(jpgU(20, 20)), picOf(jpgU(30, 30))]), "");
+  assert.equal(await B.t.sendAct(), "");
+  const sid = s.staff[1].id, ib = () => doc.getElementById("ho-in-body");
+  const openB = async () => { doc.getElementById("ho-btn").click(); await A.flush(); };
+  await openB();
+  const { cardOf } = boardOf(doc);
+  const main = () => doc.byClass(cardOf("사진 보기 시험"), "ho-cmain")[0];
+  const photos = () => doc.byClass(ib(), "ho-photo").length;
+  const xBtn = () => doc.byClass(doc.getElementById("ho-inbox"), "x")[0];
+  const shown = async i => { assert.equal(await A.t.viewPhoto(id, sid, i), ""); assert.equal(photos(), 1); return A.S.view.url; };
+  main().click();
+  // 받는 중 ✕ — 요청을 끊고 늦은 응답도 붙지 않음
+  A.net.hang = true;
+  let p = A.t.viewPhoto(id, sid, 0);
+  await A.flush();
+  let c = A.net.calls.at(-1);
+  assert.equal(c.op, "photo_get");
+  xBtn().click();
+  assert.deepEqual([c.o.signal.aborted, A.S.view], [true, null]);
+  assert.equal(await p, "");
+  A.net.hang = false;
+  const urls = A.log.urls.length;
+  // 받은 뒤 ✕ — 임시 주소를 지우고 닫힌 보드의 사진 칸을 비움, 다시 열어도 저절로 뜨지 않음
+  await openB();
+  let u = await shown(0);
+  assert.equal(A.log.urls.length, urls + 1);
+  xBtn().click();
+  assert.deepEqual([A.S.view, A.log.dropped.includes(u), photos()], [null, true, 0]);
+  await openB();
+  assert.deepEqual([A.S.view, photos()], [null, 0]);
+  // ✕가 아닌 길로 보드가 숨겨진 뒤 다시 열면 사진 보기를 닫음
+  u = await shown(1);
+  doc.getElementById("ho-inbox").classList.remove("show");
+  await openB();
+  assert.deepEqual([A.S.view, A.log.dropped.includes(u), photos()], [null, true, 0]);
+  // 카드 접기 — 그 글의 사진 보기를 닫음
+  u = await shown(0);
+  main().click();
+  assert.deepEqual([A.S.view, A.log.dropped.includes(u)], [null, true]);
+  main().click();
+  // 공용 파일 탭 — 닫음
+  u = await shown(0);
+  doc.getElementById("ho-tab-file").click();
+  await A.flush();
+  assert.deepEqual([A.S.view, A.log.dropped.includes(u)], [null, true]);
+  doc.getElementById("ho-f-all").click();
+  // 거르기 바꾸기 — 닫음
+  u = await shown(0);
+  doc.getElementById("ho-f-open").click();
+  assert.deepEqual([A.S.view, A.log.dropped.includes(u)], [null, true]);
+  doc.getElementById("ho-f-all").click();
+  // 받는 중 다른 사진 — 앞 요청을 끊음, [사진 닫기]도 받던 요청을 끊음
+  A.net.hang = true;
+  p = A.t.viewPhoto(id, sid, 0);
+  await A.flush();
+  c = A.net.calls.at(-1);
+  const p2 = A.t.loadPhoto(id, sid, A.S.view.list, 1);
+  assert.equal(c.o.signal.aborted, true);
+  assert.equal(await p, "");
+  const c2 = A.net.calls.at(-1);
+  assert.deepEqual([c2.op, c2.req.data.fid === c.req.data.fid], ["photo_get", false]);
+  doc.buttons(ib(), "사진 닫기")[0].click();
+  assert.deepEqual([c2.o.signal.aborted, A.S.view], [true, null]);
+  assert.equal(await p2, "");
+  A.net.hang = false;
+});
+
+test("조치 칸 — 보내다 끝난 글은 '미조치' 거르기·14일 기준에서 빠져도 적던 내용과 함께 남고, 글이 지워지면 적던 내용만 따로 보여 [닫기]로 정리", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s);
+  await A.connect(s.staff[0].code);
+  const doc = toolbarDoc();
+  const B = makeClient(s, { doc });
+  await B.connect(s.staff[1].code);
+  const ib = () => doc.getElementById("ho-in-body");
+  const memo = () => { const m = doc.getElementById("ho-act-memo"); return m ? m.value : null; };
+  // ① '미조치' 거르기 — 작성자가 먼저 끝냄
+  const id1 = await A.post("미조치 거르기 글", { scope: "사감", need: true });
+  await B.ho.sync();
+  doc.getElementById("ho-btn").click();
+  await B.flush();
+  doc.getElementById("ho-f-open").click();
+  B.t.openAct(id1, "act");
+  B.t.setActMemo("거르기 조치");
+  await A.ho.sync();
+  A.t.openAct(id1, "close");
+  A.t.setActMemo("먼저 끝냄");
+  assert.equal(await A.t.sendAct(), "");
+  assert.equal(await B.t.sendAct(), "작성자가 끝낸 글입니다");
+  const { cardOf } = boardOf(doc);
+  assert.ok(cardOf("미조치 거르기 글"), "끝난 글이지만 조치 칸이 열려 있어 '미조치'에도 보임");
+  assert.equal(memo(), "거르기 조치");
+  assert.ok(doc.byClass(ib(), "ho-cmsg").some(e => e.textContent === "작성자가 끝낸 글입니다"));
+  B.answers.push(false);
+  B.t.closeAct();
+  assert.equal(memo(), "거르기 조치", "버리지 않음을 고르면 그대로");
+  B.answers.push(true);
+  B.t.closeAct();
+  assert.equal(B.S.act, null);
+  assert.equal(cardOf("미조치 거르기 글"), undefined, "닫으면 '미조치'에서 빠짐");
+  doc.getElementById("ho-f-all").click();
+  // ② 14일이 지난 미조치 글 — 끝나면 목록 기준(14일)에서 빠지지만 조치 칸이 열린 동안은 남음
+  s.clock.now -= 20 * 864e5;
+  const id2 = await A.post("오래된 글", { scope: "사감", need: true });
+  s.clock.now += 20 * 864e5;
+  await B.ho.sync();
+  B.t.openAct(id2, "act");
+  B.t.setActMemo("오래된 조치");
+  await A.ho.sync();
+  A.t.openAct(id2, "close");
+  A.t.setActMemo("마무리");
+  assert.equal(await A.t.sendAct(), "");
+  assert.equal(await B.t.sendAct(), "작성자가 끝낸 글입니다");
+  assert.ok(B.S.cache.items.some(x => x.id === id2));
+  assert.ok(cardOf("오래된 글"));
+  assert.equal(memo(), "오래된 조치");
+  B.answers.push(true);
+  B.t.closeAct();
+  assert.equal(cardOf("오래된 글"), undefined, "닫으면 14일 기준대로 빠짐");
+  // ③ 적는 사이 작성자가 글을 지움 — 적던 내용만 따로
+  const id3 = await A.post("지울 글", { scope: "사감", need: true });
+  await B.ho.sync();
+  B.t.openAct(id3, "act");
+  B.t.setActMemo("지워질 조치");
+  await A.ho.sync();
+  assert.equal(await A.t.withdraw(id3), "");
+  await A.ho.sync();
+  await B.ho.sync();
+  assert.ok(!B.S.cache.items.some(x => x.id === id3));
+  const box = () => doc.byClass(ib(), "ho-box").find(e => e.textContent.startsWith("적던 조치 내용"));
+  assert.ok(box(), "적던 내용 상자");
+  assert.ok(box().textContent.includes("지워질 조치"));
+  B.answers.push(false);
+  doc.buttons(box(), "닫기")[0].click();
+  assert.equal(B.log.confirm.at(-1), "적던 내용을 버리고 닫을까요?");
+  assert.ok(box(), "버리지 않음을 고르면 그대로");
+  B.answers.push(true);
+  doc.buttons(box(), "닫기")[0].click();
+  assert.deepEqual([B.S.act, box()], [null, undefined]);
+});
+
+test("조치 칸 [보내기] — 내용이 앞뒤 빈칸을 뺀 1~200자이고 보낼 수 있는 글일 때만 눌림(사진은 선택)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s);
+  await A.connect(s.staff[0].code);
+  const doc = toolbarDoc();
+  const B = makeClient(s, { doc });
+  await B.connect(s.staff[1].code);
+  const id = await A.post("단추 시험", { scope: "사감", need: true });
+  await B.ho.sync();
+  doc.getElementById("ho-btn").click();
+  await B.flush();
+  B.t.openAct(id, "act");
+  const send = () => doc.getElementById("ho-act-send");
+  const type = v => { const m = doc.getElementById("ho-act-memo"); m.value = v; m.fire("input"); };
+  assert.equal(send().disabled, true, "빈 칸");
+  type("   ");
+  assert.equal(send().disabled, true, "빈칸만");
+  type(" 현장 확인 ");
+  assert.equal(send().disabled, false, "사진 없이 내용만");
+  assert.equal(doc.byClass(doc.getElementById("ho-in-body"), "ho-pick")[0].textContent, "사진 붙이기 (선택 · 0/3)");
+  type("");
+  assert.equal(send().disabled, true);
+  type("현장 확인");
+  // 그사이 작성자가 끝내면(목록을 받아 다시 그림) 막힘
+  await A.ho.sync();
+  A.t.openAct(id, "close");
+  A.t.setActMemo("끝");
+  assert.equal(await A.t.sendAct(), "");
+  await B.ho.sync();
+  assert.equal(send().disabled, true, "끝난 글");
+  type("현장 확인 다시");
+  assert.equal(send().disabled, true, "끝난 글은 적어도 막힘");
+});
+
+test("사진을 빼면 요청 번호를 새로 — 같은 사진을 다시 골라도 거절된 옛 번호를 다시 쓰지 않음", async () => {
+  const s = boot(["김사감", "이사감"]);
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("다시 고르기", { scope: "사감", need: true });
+  await B.ho.sync();
+  B.t.openAct(id, "act");
+  B.t.setActMemo("사진 조치");
+  assert.equal(await B.t.addPhotos([picOf(jpgU(20))]), "");
+  const RE = "앞서 올린 사진을 운영자가 지웠거나 옮겼거나 바꿨습니다 — 사진을 다시 골라 주세요";
+  B.net.raw = r => (r.op === "act" ? { status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "bad", message: RE }) } : null);
+  assert.equal(await B.t.sendAct(), RE);
+  assert.equal(await B.t.sendAct(), RE);
+  const acts = () => B.net.calls.filter(c => c.op === "act").map(c => c.req.data.req);
+  assert.equal(new Set(acts()).size, 1, "같은 입력이면 같은 번호");
+  B.t.dropPhoto(0);
+  assert.equal(await B.t.addPhotos([picOf(jpgU(20))]), "");
+  B.net.raw = null;
+  assert.equal(await B.t.sendAct(), "");
+  assert.equal(new Set(acts()).size, 2, "뺀 뒤 같은 사진을 다시 골라도 새 번호");
+});
+
+test("접힌 카드 — 받는 사람 모두 조치해 끝난 글도 가장 최근 조치 한 줄", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  const B = makeClient(s), C = makeClient(s);
+  await B.connect(s.staff[1].code);
+  await C.connect(s.staff[2].code);
+  const id = await A.post("모두 조치 글", { scope: "사감", need: true });
+  for (const [X, m] of [[B, "이사감 조치"], [C, "박사감 조치"]]) {
+    await X.ho.sync();
+    X.t.openAct(id, "act");
+    X.t.setActMemo(m);
+    assert.equal(await X.t.sendAct(), "");
+    s.clock.now += 60e3;
+  }
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  const { cardOf } = boardOf(doc);
+  const lines = doc.byClass(cardOf("모두 조치 글"), "ho-acks").map(e => e.textContent);
+  assert.equal(lines[0], "확인 2/2 · 조치 2/2");
+  assert.match(lines[1], /^조치: 박사감 .+ — 박사감 조치$/);
+});
+
+test("받는 사람 더하기가 '지워진 글'을 받으면 쓰기 세대를 올려 앞서 받던 목록을 버림(지운 글이 되살아나지 않음)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s);
+  await A.connect(s.staff[0].code);
+  const id = await A.post("더하다 지워질 글", { scope: "직접", pick: [s.staff[1].id] });
+  await A.ho.sync();
+  // 지우기 전에 만든 목록 응답을 붙잡아 둠
+  const gate = deferred();
+  A.net.raw = req => (req.op === "list" ? { status: 200, text: s.callRaw(JSON.stringify(req)) } : null);
+  A.net.gate = gate;
+  const lists = () => A.net.calls.filter(c => c.op === "list").length;
+  const n0 = lists();
+  const p = A.ho.sync();
+  await A.flush();
+  A.net.raw = null;
+  A.net.gate = null;
+  const T2 = makeClient(s);
+  await T2.connect(s.staff[0].code);
+  assert.equal(await T2.t.withdraw(id), "");
+  await T2.ho.sync();
+  A.t.openAdd(id);
+  A.t.toggleAdd(s.staff[2].id);
+  assert.equal(await A.t.addTo(), "지워진 글이라 받는 사람을 더하지 않았습니다");
+  gate.resolve();
+  await p;
+  await A.flush();
+  assert.equal(lists(), n0 + 2, "앞의 목록은 버리고 한 번 더 받음");
+  assert.equal(A.S.cache.items.some(x => x.id === id), false);
+});
+
+test("조치 결과를 모를 때(응답 유실) — 목록에 내 기록이 보여도 같은 입력이면 같은 번호로 다시 보냄, 글이 그사이 지워졌으면 적은 것으로 정리, 목록에 없는 글은 적던 내용·사진·[다시 보내기](감사실장 final)", async () => {
+  const s = boot(["김사감", "이사감"]);
+  const doc = toolbarDoc();
+  const A = makeClient(s), B = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const me = s.staff[1].id;
+  // (1) 서버는 적고 응답만 잃음 — 목록에 내 조치가 보여도 같은 입력이면 다시 보낼 수 있음(같은 요청 번호, 서버는 그대로 돌려줌)
+  const id1 = await A.post("유실 시험 1", { scope: "사감", need: true });
+  await B.ho.sync();
+  B.t.openAct(id1, "act");
+  B.t.setActMemo("처리함");
+  B.net.drop = 1;
+  assert.match(await B.t.sendAct(), /^보내지 못했습니다 — 연결을 확인하고 다시 누르세요/);
+  const rq = B.net.calls.at(-1).req.data.req;
+  assert.equal(B.S.act.unsure, true);
+  await B.ho.sync();
+  const it = B.t.view().find(i => i.id === id1);
+  assert.ok(it.dones.some(d => d.sid === me), "목록에 내 조치가 보임");
+  assert.equal(B.t.actSendable(it, B.S.act), true, "결과를 모르면 같은 입력으로 다시");
+  B.t.setActMemo("처리함 고침");
+  assert.equal(B.t.actSendable(it, B.S.act), false, "내용을 바꾸면 새 요청이라 막음");
+  B.t.setActMemo("처리함");
+  assert.equal(await B.t.sendAct(), "");
+  assert.equal(B.net.calls.at(-1).req.data.req, rq);
+  assert.equal(B.S.act, null);
+  assert.equal(ackRows(s).filter(r => r[0] === id1 && r[3] === "조치 완료").length, 1);
+  // 바쁨(서버가 적기 전에 거절)은 결과를 아는 실패 — 다시 보내기 허용 표시를 하지 않음
+  const id2 = await A.post("유실 시험 2", { scope: "사감", need: true });
+  await B.ho.sync();
+  B.t.openAct(id2, "act");
+  B.t.setActMemo("처리 후 지워짐");
+  assert.equal(await B.t.addPhotos([picOf(jpgU(20))]), "");
+  B.net.raw = r => (r.op === "act" ? { status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "busy", message: "바쁨" }) } : null);
+  await B.t.sendAct();
+  assert.equal(B.S.act.unsure, false);
+  B.net.raw = null;
+  // (2) 응답을 잃은 사이 작성자가 글을 지움 — 목록에 없는 글: 적던 내용·사진을 남기고 중립 문구·[다시 보내기], 다시 보내면 서버가 "적은 뒤 지워짐"(saved)으로 답해 정리
+  B.net.drop = 1;
+  await B.t.sendAct();
+  const rq2 = B.net.calls.at(-1).req.data.req;
+  assert.equal(await A.t.withdraw(id2), "");
+  await A.ho.sync();
+  await B.ho.sync();
+  assert.equal(B.t.view().some(i => i.id === id2), false);
+  doc.getElementById("ho-btn").click();
+  await B.flush();
+  B.t.renderInbox();
+  const txt = doc.text("ho-in-body");
+  assert.match(txt, /적던 조치 내용 — 이 글이 지금 목록에 없습니다/);
+  assert.match(txt, /처리 후 지워짐/);
+  assert.doesNotMatch(txt, /글이 지워져 보낼 수 없습니다/);
+  assert.equal(doc.buttons(doc.body, "다시 보내기").length, 1);
+  assert.equal([...doc.body.walk()].filter(n => n.tagName === "img" && n.getAttribute("alt") === "붙인 사진 1").length, 1, "사진도 보임");
+  doc.buttons(doc.body, "다시 보내기")[0].click();
+  await B.flush();
+  assert.equal(B.net.calls.filter(c => c.op === "act").at(-1).req.data.req, rq2);
+  assert.equal(B.S.act, null);
+  assert.ok(B.log.notify.includes("적은 뒤 글이 지워졌습니다"));
+  assert.equal(ackRows(s).filter(r => r[0] === id2 && r[3] === "조치 완료").length, 1);
+});
+
+test("못 보낸 옛 조치 — [내용 보기]로 원문 전체, [조치 칸에 채우기]로 그 항목을 채우고, 조치가 올라가면 그 한 줄만 지움(같은 글의 다른 원문은 남김, 감사실장 final)", async () => {
+  const s = boot(["김사감", "이사감"]);
+  const doc = toolbarDoc();
+  const A = makeClient(s), B = makeClient(s, { doc });
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("옛 조치 둘", { scope: "사감", need: true });
+  await B.ho.sync();
+  const long = "가".repeat(45) + " 끝부분";
+  const o1 = ox("ack", id, { kind: "done", cf: B.S.cid, me: s.staff[1].id, sv: SV1 });
+  o1.data.memo = long;
+  // 같은 글의 둘째 원문은 옛 판(v1) 큐에서(v3 큐는 글마다 조치 완료 번호가 하나)
+  const o2 = ox("ack", id, { me: s.staff[1].id, kind: "done" });
+  o2.data.memo = "둘째 원문";
+  B.store.m.set(K.outbox, JSON.stringify([o1]));
+  await B.ho.sync();
+  B.store.m.set(K.outbox1, JSON.stringify([o2]));
+  B.fire(K.outbox1);
+  await B.flush();
+  const f = B.t.readFailed2();
+  assert.deepEqual(f.map(e => e.memo), [long, "둘째 원문"]);
+  doc.getElementById("ho-btn").click();
+  await B.flush();
+  B.t.renderInbox();
+  assert.equal(doc.text("ho-in-body").includes(long), false, "접힌 줄은 40자");
+  // 화면은 최근 것이 위 — [1]이 첫 원문
+  const folds = doc.buttons(doc.body, "접기").length;
+  doc.buttons(doc.body, "내용 보기")[1].click();
+  assert.ok(doc.text("ho-in-body").includes(long), "펼치면 원문 전체");
+  assert.equal(doc.buttons(doc.body, "접기").length, folds + 1);
+  assert.equal(doc.buttons(doc.body, "조치 칸에 채우기").length, 2);
+  doc.buttons(doc.body, "조치 칸에 채우기")[1].click();
+  assert.deepEqual([B.S.act.memo, B.S.act.from], [long, { at: f[0].at, oid: f[0].oid }]);
+  assert.equal(await B.t.sendAct(), "");
+  await B.flush();
+  assert.deepEqual(B.t.readFailed2().map(e => e.memo), ["둘째 원문"], "채운 항목만 지움");
+  // 조치가 올라간 뒤에는 [조치 칸에 채우기]가 없음(남은 원문은 [버리기])
+  B.t.renderInbox();
+  assert.equal(doc.buttons(doc.body, "조치 칸에 채우기").length, 0);
+  // 칸을 연 뒤에 옮겨진 원문(채우지 않음)은 조치가 올라가도 지우지 않음
+  const id2 = await A.post("옛 조치 하나", { scope: "사감", need: true });
+  await B.ho.sync();
+  B.t.openAct(id2, "act");
+  assert.deepEqual([B.S.act.memo, B.S.act.from], ["", null]);
+  const o3 = ox("ack", id2, { kind: "done", cf: B.S.cid, me: s.staff[1].id, sv: SV1 });
+  o3.data.memo = "셋째 원문";
+  B.store.m.set(K.outbox, JSON.stringify([o3]));
+  await B.ho.sync();
+  B.t.setActMemo("새로 쓴 조치");
+  assert.equal(await B.t.sendAct(), "");
+  await B.flush();
+  assert.deepEqual(B.t.readFailed2().map(e => e.memo), ["둘째 원문", "셋째 원문"]);
+  // 채운 원문을 고쳐 보내면 그 원문은 지움(글의 [다시 쓰기]처럼 — 고친 조치가 서버에 닿은 뒤)
+  const id3 = await A.post("옛 조치 고침", { scope: "사감", need: true });
+  await B.ho.sync();
+  const o4 = ox("ack", id3, { kind: "done", cf: B.S.cid, me: s.staff[1].id, sv: SV1 });
+  o4.data.memo = "넷째 원문";
+  B.store.m.set(K.outbox, JSON.stringify([o4]));
+  await B.ho.sync();
+  B.t.openAct(id3, "act");
+  assert.equal(B.S.act.memo, "넷째 원문");
+  B.t.setActMemo("넷째 원문 고침");
+  B.net.down = true;
+  assert.match(await B.t.sendAct(), /^보내지 못했습니다/);
+  B.net.down = false;
+  assert.ok(B.t.readFailed2().some(e => e.memo === "넷째 원문"), "닿기 전에는 남김");
+  assert.equal(await B.t.sendAct(), "");
+  await B.flush();
+  assert.deepEqual(B.t.readFailed2().map(e => e.memo), ["둘째 원문", "셋째 원문"]);
+});
+
+test("옛 판(v1) 조치 내용 — 사감 ID가 적힌 것은 그 사람으로 확인될 때만 보이고 채움, 쓴 사람을 모르는 것은 아무에게도(지금 연결에 묶지 않음, 감사실장 final)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s);
+  await A.connect(s.staff[0].code);
+  const id = await A.post("v1 조치", { scope: "사감", need: true });
+  const v1a = ox("ack", id, { me: s.staff[1].id, kind: "done" });
+  v1a.data.memo = "이사감 옛 조치";
+  const v1b = ox("ack", id, { me: null, kind: "done" });
+  v1b.oid = "a:x:" + id;
+  v1b.data.memo = "주인 모름 옛 조치";
+  const doc = toolbarDoc();
+  const st = memStore({ [K.outbox1]: JSON.stringify([v1a, v1b]) });
+  const B = makeClient(s, { store: st, doc });
+  // 같은 태블릿에 박사감이 먼저 연결 — 옮기기는 박사감 연결에서 일어나도 내용은 박사감에게 보이지 않음
+  await B.connect(s.staff[2].code);
+  await B.flush();
+  const f = B.t.readFailed2();
+  assert.deepEqual(f.map(e => [e.sid, e.own, e.memo]), [[s.staff[1].id, "sid", "이사감 옛 조치"], ["", "none", "주인 모름 옛 조치"]]);
+  assert.ok(f.every(P.validFail));
+  assert.equal(P.validFail({ ...f[0], own: "other" }), false);
+  doc.getElementById("ho-btn").click();
+  await B.flush();
+  B.t.renderInbox();
+  let txt = doc.text("ho-in-body");
+  assert.doesNotMatch(txt, /이사감 옛 조치|주인 모름 옛 조치/);
+  assert.match(txt, /다른 개인 코드로 보내지 못한 것/);
+  assert.match(txt, /예전 판 기록\(쓴 사람을 알 수 없어 내용은 숨김 — 버려 주세요\)/);
+  B.t.openAct(id, "act");
+  assert.equal(B.S.act.memo, "", "박사감 칸에 남의 내용을 채우지 않음");
+  B.answers.push(true);
+  B.t.closeAct();
+  // 이사감 코드로 바꿈 — 이사감 것만 보이고 채움, 주인 모름은 계속 숨김
+  await B.connect(s.staff[1].code);
+  await B.ho.sync();
+  doc.getElementById("ho-btn").click();
+  await B.flush();
+  B.t.renderInbox();
+  txt = doc.text("ho-in-body");
+  assert.match(txt, /이사감 옛 조치/);
+  assert.doesNotMatch(txt, /주인 모름 옛 조치/);
+  B.t.openAct(id, "act");
+  assert.equal(B.S.act.memo, "이사감 옛 조치");
+});
+
+test("코드 주인이 바뀌었다는 응답(who) — 사진 보기를 닫고, 목록으로 주인을 다시 확인할 때까지 조치·사진 보기를 열지 않음(감사실장 final)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("사진 글", { scope: "사감", need: true });
+  const id2 = await A.post("다음 글", { scope: "사감", need: true });
+  await B.ho.sync();
+  B.t.openAct(id, "act");
+  B.t.setActMemo("사진 조치");
+  assert.equal(await B.t.addPhotos([picOf(jpgU(20))]), "");
+  assert.equal(await B.t.sendAct(), "");
+  assert.equal(await B.t.viewPhoto(id, s.staff[1].id, 0), "");
+  const vu = B.S.view.url;
+  B.t.openAct(id2, "act");
+  B.t.setActMemo("주인 바뀜");
+  // who 뒤 목록 요청을 붙잡아 둠(확인 전 상태를 봄)
+  let rel;
+  const gate = { promise: new Promise(r => (rel = r)) };
+  B.net.onFetch = c => { if (c.op === "list") B.net.gate = gate; };
+  B.net.raw = r => (r.op === "act" ? { status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "who", message: "개인 코드의 주인이 바뀌었습니다" }) } : null);
+  assert.equal(await B.t.sendAct(), "개인 코드의 주인이 바뀌었습니다");
+  B.net.raw = null;
+  assert.deepEqual([B.S.act, B.S.view, B.log.dropped.includes(vu), B.S.whoHold === B.S.cid], [null, null, true, true]);
+  B.t.openAct(id2, "act");
+  assert.equal(B.S.act, null, "주인 확인 전에는 조치 칸을 열지 않음");
+  const n0 = B.net.calls.length;
+  assert.equal(await B.t.viewPhoto(id, s.staff[1].id, 0), "");
+  assert.deepEqual([B.S.view, B.net.calls.length], [null, n0], "사진도 받지 않음");
+  // 목록으로 같은 사람이 확인되면 풂
+  B.net.onFetch = null;
+  B.net.gate = null;
+  rel();
+  await B.flush();
+  await B.ho.sync();
+  assert.equal(B.S.whoHold, "");
+  B.t.openAct(id2, "act");
+  assert.equal(B.S.act.id, id2);
+});
+
+test("바로 쓴 결과 반영 — 더 오래된 변경 순서(rev)의 응답은 버림, 이번에 지운 글은 되살리지 않음(목록이 다시 주면 풂), 없던 글은 넣고 미조치 한도를 넘으면 표시(감사실장 final)", async () => {
+  const s = boot(["김사감", "이사감"]);
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("순서 시험", { scope: "사감", need: true });
+  await B.ho.sync();
+  const base = B.S.cache.items.find(i => i.id === id);
+  assert.equal(base.rev, 0);
+  const body = () => B.S.cache.items.find(i => i.id === id)?.body;
+  B.t.putItem({ ...base, rev: 5, body: "새것" });
+  B.t.putItem({ ...base, rev: 3, body: "옛것" });
+  assert.equal(body(), "새것", "늦게 온 오래된 응답은 버림");
+  B.t.putItem({ ...base, rev: 5, body: "같은 순서" });
+  assert.equal(body(), "같은 순서");
+  B.t.cacheDrop(id);
+  B.t.putItem({ ...base, rev: 9 });
+  assert.equal(body(), undefined, "지운 글은 늦은 응답으로 되살리지 않음");
+  await B.ho.sync();
+  assert.equal(body(), "순서 시험", "목록이 다시 주면 풂");
+  B.t.putItem({ ...base, rev: 9, body: "다시 받음" });
+  assert.equal(body(), "다시 받음");
+  // 받아 둔 목록에 없던 글 — 넣음
+  B.S.cache.items = B.S.cache.items.filter(i => i.id !== id);
+  B.t.putItem({ ...base, rev: 10 });
+  assert.equal(body(), "순서 시험");
+  // 서버 변경 순서 — 확인 탭 기록 수(위에서 넣은 큰 값은 목록으로 되돌림 — 목록은 늘 통째로 바꿈)
+  await B.ho.sync();
+  assert.equal(B.S.cache.items.find(i => i.id === id).rev, 0);
+  B.t.openAct(id, "act");
+  B.t.setActMemo("순서 조치");
+  assert.equal(await B.t.sendAct(), "");
+  const nRows = ackRows(s).filter(r => r[0] === id).length;
+  assert.ok(nRows >= 1);
+  assert.equal(B.S.cache.items.find(i => i.id === id).rev, nRows);
+  await A.ho.sync();
+  assert.equal(A.S.cache.items.find(i => i.id === id).rev, nRows);
+  // 미조치 한도(150) — 넣어서 넘으면 잘린 미조치 표시
+  B.S.cache.items = Array.from({ length: LIM.openMax }, (_, i) => ({ ...base, id: id20("open" + i), rev: 0 }));
+  B.S.cache.openMore = false;
+  B.t.putItem({ ...base, rev: 11 });
+  assert.equal(B.S.cache.openMore, true);
+  assert.equal(B.S.cache.items.filter(P.isOpen).length, LIM.openMax);
+});
+
+test("옛 항목 옮기기 — 같은 번호라도 조치 내용이 다르면 옮긴 것으로 보지 않음(v1은 깨진 항목 보관, v3 큐는 못 보낸 글에 따로, 감사실장 final)", async () => {
+  const s = boot(["김사감", "이사감"]);
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("같은 번호", { scope: "사감", need: true });
+  await B.ho.sync();
+  // v1 — 처음 옮긴 뒤 같은 번호·다른 내용이 다시 오면 원문을 깨진 항목 보관으로
+  const a1 = ox("ack", id, { me: s.staff[1].id, kind: "done" });
+  a1.data.memo = "처음 내용";
+  B.store.m.set(K.outbox1, JSON.stringify([a1]));
+  B.fire(K.outbox1);
+  await B.flush();
+  assert.deepEqual(B.t.readFailed2().map(e => e.memo), ["처음 내용"]);
+  const a2 = { ...a1, data: { ...a1.data, memo: "다른 내용" } };
+  B.store.m.set(K.outbox1, JSON.stringify([a2]));
+  B.fire(K.outbox1);
+  await B.flush();
+  assert.deepEqual(B.t.readFailed2().map(e => e.memo), ["처음 내용"]);
+  assert.equal(B.store.m.has(K.outbox1), false);
+  assert.ok(B.store.json(K.bad).some(b => b.raw === JSON.stringify(a2)), "다른 내용은 깨진 항목 보관에");
+  // 같은 내용이 다시 오면 그냥 지움(보관하지 않음)
+  const nBad = B.store.json(K.bad).length;
+  B.store.m.set(K.outbox1, JSON.stringify([a1]));
+  B.fire(K.outbox1);
+  await B.flush();
+  assert.equal(B.store.json(K.bad).length, nBad);
+  // v3 큐의 판 4 전 조치 완료 — 같은 번호가 이미 못 보낸 글에 있어도 내용이 다르면 따로 남김
+  const id2 = await A.post("같은 번호 2", { scope: "사감", need: true });
+  await B.ho.sync();
+  const o1 = ox("ack", id2, { kind: "done", cf: B.S.cid, me: s.staff[1].id, sv: SV1 });
+  o1.data.memo = "큐 내용 1";
+  B.store.m.set(K.outbox, JSON.stringify([o1]));
+  await B.ho.sync();
+  const o2 = { ...o1, data: { ...o1.data, memo: "큐 내용 2" } };
+  B.store.m.set(K.outbox, JSON.stringify([o2]));
+  await B.ho.sync();
+  assert.deepEqual(B.t.readFailed2().filter(e => e.id === id2).map(e => e.memo), ["큐 내용 1", "큐 내용 2"]);
+});
+
+test("옛 판(v2)에서 아직 옮기지 못한 것은 글만이 아니라 확인·조치·삭제도 셈(감사실장 final)", async () => {
+  const s = boot();
+  const doc = toolbarDoc();
+  const A0 = makeClient(s);
+  await A0.connect(s.staff[0].code);
+  const cfg = A0.store.m.get(K.cfg), me = s.staff[0].id;
+  const v2 = [ox("ack", id20("left1"), { v2: true, sv: SV1, me, kind: "done" }), ox("withdraw", id20("left2"), { v2: true, sv: SV1, me })];
+  const st = memStore({ [K.cfg]: cfg, [K.outbox2]: JSON.stringify(v2) });
+  const L = mutex();
+  const rel = L.hold("handover-outbox");
+  const A = makeClient(s, { store: st, doc, locks: L });
+  A.ho.start();
+  await A.flush(20);
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  assert.match(doc.text("ho-in-body"), /옛 판에서 옮기지 못한 것[(]글·조치·확인·삭제[)] 2건이 더 있습니다/);
+  rel();
+  await settle(A);
+  A.t.renderInbox();
+  assert.doesNotMatch(doc.text("ho-in-body"), /옛 판에서 옮기지 못한 것/);
+});
+
+test("조치 입력 칸 — 글자 수를 자르지 않음(200자를 넘으면 [보내기]만 막고 수를 보임), 같은 초의 조치는 뒤에 적힌 것이 접힌 줄에(감사실장 final)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const doc = toolbarDoc();
+  const A = makeClient(s, { doc }), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("길이 시험", { scope: "사감", need: true });
+  await B.ho.sync();
+  // 입력 칸 — maxlength 없음
+  const bdoc = toolbarDoc();
+  const B2 = makeClient(s, { doc: bdoc, store: B.store });
+  B2.ho.start();
+  await B2.flush(20);
+  await B2.ho.sync();
+  bdoc.getElementById("ho-btn").click();
+  await B2.flush();
+  B2.t.openAct(id, "act");
+  const ta = bdoc.getElementById("ho-act-memo");
+  assert.equal(ta.getAttribute("maxlength"), null);
+  B2.t.setActMemo("가".repeat(250));
+  B2.t.renderInbox();
+  assert.equal(B2.S.act.memo.length, 250, "자르지 않음");
+  assert.equal(bdoc.text("ho-act-n"), "250/200");
+  assert.equal(bdoc.getElementById("ho-act-send").disabled, true);
+  // 같은 초의 조치 두 건 — 서버 배열에서 뒤의 것이 최신
+  doc.getElementById("ho-btn").click();
+  await A.flush();
+  const base = A.S.cache.items.find(i => i.id === id);
+  const T = base.at;
+  A.t.putItem({ ...base, rev: 2, dones: [{ sid: s.staff[1].id, name: "이사감", at: T, memo: "앞의 조치", ph: [] }, { sid: s.staff[2].id, name: "박사감", at: T, memo: "뒤의 조치", ph: [] }] });
+  A.t.renderInbox();
+  assert.match(doc.text("ho-in-body"), /조치: 박사감 [^—]* — 뒤의 조치/);
+});
+
+test("보낼 목록의 who·작성자 쪽 who — 사진 보기·조치 칸을 닫고, 주인 확인 전에는 받는 사람 더하기를 열지 않음(감사실장 final)", async () => {
+  const s = boot(["김사감", "이사감", "박사감"]);
+  const A = makeClient(s), B = makeClient(s);
+  await A.connect(s.staff[0].code);
+  await B.connect(s.staff[1].code);
+  const id = await A.post("사진 글", { scope: "직접", pick: [s.staff[1].id], need: true });
+  const id2 = await A.post("확인할 글", { scope: "직접", pick: [s.staff[1].id] });
+  await B.ho.sync();
+  B.t.openAct(id, "act");
+  B.t.setActMemo("사진 조치");
+  assert.equal(await B.t.addPhotos([picOf(jpgU(20))]), "");
+  assert.equal(await B.t.sendAct(), "");
+  // B — 사진을 보고 조치 칸을 연 채, 보낼 목록의 확인이 who를 받음
+  assert.equal(await B.t.viewPhoto(id, s.staff[1].id, 0), "");
+  const vu = B.S.view.url;
+  const id3 = await A.post("조치할 다음 글", { scope: "직접", pick: [s.staff[1].id], need: true });
+  await B.ho.sync();
+  B.t.openAct(id3, "act");
+  B.t.setActMemo("적던 것");
+  B.net.raw = r => (r.op === "ack" ? { status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "who", message: "개인 코드의 주인이 바뀌었습니다" }) } : null);
+  await B.t.ack(id2, "ack");
+  await B.ho.sync();
+  B.net.raw = null;
+  assert.deepEqual([B.S.view, B.log.dropped.includes(vu), B.S.act], [null, true, null]);
+  // A(작성자) — 끝내기가 who를 받음: 목록으로 확인하기 전에는 더하기를 열지 않음
+  await A.ho.sync();
+  A.t.openAct(id3, "close");
+  A.t.setActMemo("마무리");
+  let rel;
+  const gate = { promise: new Promise(r => (rel = r)) };
+  A.net.onFetch = c => { if (c.op === "list") A.net.gate = gate; };
+  A.net.raw = r => (r.op === "close" ? { status: 200, text: JSON.stringify({ proto: 4, ok: false, error: "who", message: "개인 코드의 주인이 바뀌었습니다" }) } : null);
+  assert.equal(await A.t.sendAct(), "개인 코드의 주인이 바뀌었습니다");
+  A.net.raw = null;
+  A.S.exp.add(id3);
+  A.t.openAdd(id3);
+  assert.equal(A.S.add, null, "주인 확인 전에는 더하기를 열지 않음");
+  A.net.onFetch = null;
+  A.net.gate = null;
+  rel();
+  await A.flush();
+  await A.ho.sync();
+  A.t.openAdd(id3);
+  assert.equal(A.S.add.id, id3);
 });

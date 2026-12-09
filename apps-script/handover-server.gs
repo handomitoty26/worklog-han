@@ -2,13 +2,13 @@
 
 // 규칙(설계서 review-purpose.md): 인증은 허용 목록(모양 맞는 12자 코드 + 상태 정확히 "사용" + 사감 ID가 표에서 하나),
 // 이름·권한은 서버만 정함, 같은 요청을 두 번 받아도 결과가 같음, 모든 칸은 텍스트 서식(@) + 앞글자 막기.
-// 업무 보드(proto 3): 누가 어느 글을 보는지는 서버만 가른다 — 볼 수 없는 글은 응답에 한 글자도 싣지 않고, 판·범위·받는 사람·검증 칸이
+// 업무 보드(proto 4 — 판 3 글 그대로, 조치는 받는 사람마다·작성자는 끝냄·조치 사진): 누가 어느 글을 보는지는 서버만 가른다 — 볼 수 없는 글은 응답에 한 글자도 싣지 않고, 판·범위·받는 사람·검증 칸이
 // 어긋나면 작성자만 본다(전원 공개로 넘기지 않음). 받는 사람은 올릴 때 확정한 처음 값 그대로, 더하기는 `확인` 탭 "더함" 한 줄로만.
 // 공용 파일: 드라이브는 이 앱이 만든 파일만(drive.file), 장부는 드라이브 폴더 자체, 앱에서는 지우지 않음,
 // 서버가 밖으로 부르는 주소는 드라이브 내용 받기 하나뿐.
 
 var HO = {
-  PROTO: 3,
+  PROTO: 4,
   CODE_CHARS: "ABCDEFGHJKLMNPQRSTUVWXYZ23456789",
   BODY_MAX: 2000,
   PLACE_MAX: 30,
@@ -41,19 +41,27 @@ var HO = {
   OLD_CATS: 50,
   SLOTS: 4,
   SLOT_MS: 360000,
+  RECENT_MS: 600000,
+  RECENT_MAX: 200,
+  CLEAN_MAX: 150,
   HOUR_BYTES: 314572800,
   PUT_TTL: 21600,
   FOLDER_NAME: "사감실 공용 파일",
   FOLDER_MIME: "application/vnd.google-apps.folder",
+  // 조치 사진(판 4) — 한 장 1.5MB·한 조치 3장, 공용 폴더와 따로인 사진 폴더, 시트 준비 표시
+  PHOTO_MAX: 1572864,
+  PHOTO_COUNT: 3,
+  PHOTO_FOLDER_NAME: "업무 공유 조치 사진",
+  BOARD: "4",
   SHEETS: {
     "사감": ["사감 ID", "이름", "코드", "상태", "만든 시각", "소속"],
     "인계": ["id", "받은 시각", "날짜", "시각", "근무지", "작성자 ID", "작성자 이름", "내용", "상태", "취소 시각", "판", "범위", "받는 사람", "긴급", "조치 필요", "검증"],
-    "확인": ["인계 id", "사감 ID", "이름", "종류", "시각", "메모"],
+    "확인": ["인계 id", "사감 ID", "이름", "종류", "시각", "메모", "사진", "요청"],
     "분류": ["분류 이름"],
     "문장": ["분류", "문장"]
   },
   // 옛 판 머리줄 길이 — 앞부분이 지금 머리줄과 같고 그 뒤가 비면 setupSheets가 새 칸 이름을 붙임
-  OLD_HEAD: { "사감": 5, "인계": 10 }
+  OLD_HEAD: { "사감": 5, "인계": 10, "확인": 6 }
 };
 var FID_RE = /^[A-Za-z0-9_-]{10,100}$/;
 var PUT_ID_RE = /^[A-Za-z0-9]{20}$/;
@@ -88,10 +96,11 @@ function doPost(e) {
     var me = findStaff_(code);
     if (!me) return out_({ ok: false, error: "auth" });
     var op = req.op, r;
-    if (op === "file_put" ? pr.rest === null : (pr.rest !== null || raw.length > HO.REQ_MAX)) return out_(bad_("요청 형식이 맞지 않습니다"));
+    // 본문(줄바꿈 뒤)은 공용 파일 올리기(꼭)와 사진이 있는 조치(있을 때만)만 — 그 밖은 머리 한 줄 2만 자까지
+    if (op === "file_put" ? pr.rest === null : op === "act" ? (pr.rest === null && raw.length > HO.REQ_MAX) : (pr.rest !== null || raw.length > HO.REQ_MAX)) return out_(bad_("요청 형식이 맞지 않습니다"));
     // 글 쓰기(올리기·확인·더하기·삭제)는 앱이 그 항목을 만든 팀원 ID(who)를 함께 보냄 — 시트에서 코드 주인이 바뀌었으면 쓰지 않음(앱은 항목을
     // 보낼 목록에 둔 채 목록을 다시 받아 주인을 가림 — 감사 지적)
-    if ((op === "post" || op === "ack" || op === "addto" || op === "withdraw") && req.who !== me.id) {
+    if ((op === "post" || op === "ack" || op === "act" || op === "close" || op === "addto" || op === "withdraw") && req.who !== me.id) {
       return out_({ ok: false, error: "who", message: "개인 코드의 주인이 바뀌었습니다 — 목록을 다시 받습니다" });
     }
     if (op === "list") r = list_(me, code);
@@ -102,6 +111,9 @@ function doPost(e) {
     else if (op === "files") r = files_(me, code, req.data);
     else if (op === "file_put") r = filePut_(me, code, req.data, pr.rest);
     else if (op === "file_get") r = fileGet_(me, code, req.data);
+    else if (op === "act") r = act_(me, code, req.data, pr.rest);
+    else if (op === "close") r = close_(me, code, req.data);
+    else if (op === "photo_get") r = photoGet_(me, code, req.data);
     else r = bad_("알 수 없는 요청입니다");
     if (maintOn_()) return out_(maint_());
     if (r.ok) r.me = me;
@@ -122,7 +134,7 @@ function doGet() {
 // 함께 팀원(지금 "사용")과 자주 쓰는 문장. 응답 직전에 팀원을 다시 확인(읽는 사이 "중지"된 팀원에게 글을 주지 않음 — 설계 표 6)
 function list_(me, code) {
   var from = nowMs_() - HO.LIST_DAYS * DAY_MS, staff = staffTable_(), sm = staffMap_(staff);
-  var ix = index_(rows_(sheet_("확인"), 6)), ho = rows_(sheet_("인계"), 16), dup = dupIds_(ho);
+  var ix = index_(rows_(sheet_("확인"), 8)), ho = rows_(sheet_("인계"), 16), dup = dupIds_(ho);
   var seen = Object.create(null), open = [], recent = [];
   for (var i = 0; i < ho.length; i++) {
     var h = hoOf_(ho[i]);
@@ -146,7 +158,7 @@ function list_(me, code) {
   var pick = open.concat(recent.slice(0, HO.LIST_TOTAL - open.length)).sort(byAt_);
   var r = {
     ok: true,
-    items: pick.map(function (e) { return item_(e.h, e.acc, e.rc, sm); }),
+    items: pick.map(function (e) { return item_(e.h, e.acc, e.rc, sm, me.id); }),
     team: staff.filter(function (s) { return s.on; }).map(function (s) { return { id: s.id, name: s.name, team: s.team }; }),
     phrases: phrases_()
   };
@@ -200,38 +212,309 @@ function post_(me, code, d) {
 // 확인·조치 완료 — 행을 찾은 즉시 볼 수 있는지부터(숨은 글·없는 글은 같은 답), 그다음 취소·권한·중복(설계 표 3·4)
 function ack_(me, code, d) {
   if (!isObj_(d)) return bad_("확인 형식이 맞지 않습니다");
-  var hid = d.id, kind = d.kind, memo = d.memo === undefined ? "" : d.memo;
+  var hid = d.id;
   if (typeof hid !== "string" || !HID_RE.test(hid)) return bad_("글 번호 형식이 맞지 않습니다");
-  var label = labelOf_(kind);
-  if (!label) return bad_("확인 종류가 맞지 않습니다");
-  if (typeof memo !== "string" || memo.length > HO.MEMO_MAX) return bad_("메모는 200자까지입니다");
-  if (kind === "ack" && memo.trim()) return bad_("확인에는 메모를 쓰지 않습니다");
+  // 판 4 — 조치는 [조치했어요](act)·[끝내기](close)로만(옛 앱의 조치는 판 번호에서 먼저 막힘)
+  if (d.kind !== "ack") return bad_("조치는 [조치했어요]로 보냅니다 — 앱을 새로 고쳐 주세요");
+  if (d.memo !== undefined && (typeof d.memo !== "string" || d.memo.trim())) return bad_("확인에는 메모를 쓰지 않습니다");
   return locked_(function () {
     if (!sameStaff_(code, me)) return { ok: false, error: "auth" };
     var f = findHo_(sheet_("인계"), hid), sh = sheet_("확인");
-    var h = f && !f.dup ? hoOf_(f.r) : null, x = h ? index_(rows_(sh, 6))[hid] || empty_() : null, acc = h ? access_(h, x, me.id) : null;
+    var h = f && !f.dup ? hoOf_(f.r) : null, x = h ? index_(rows_(sh, 8))[hid] || empty_() : null, acc = h ? access_(h, x, me.id) : null;
     if (!acc) return bad_("없는 글입니다");
-    // 순서: 볼 수 있는지 → 권한 → 취소된 글(ok·gone, 쓰지 않음) → 중복 — 권한이 없는 요청은 글이 취소됐어도 거절(삭제·더하기와 같음)
-    var mine = acc.mine, rcpt = acc.v === 3 && !acc.bad && acc.all.indexOf(me.id) >= 0, rc = recs_(h, acc, x);
-    if (kind === "ack") {
-      // 판 3 받는 사람만(옛 글은 작성자만 보므로 확인할 사람이 없음 — 결정 13)
-      if (mine) return bad_("내 글은 확인하지 않습니다");
-      if (!rcpt) return bad_("받는 사람만 확인합니다");
-      if (h.st !== "정상") return { ok: true, gone: true };
-      if (rc.ackBy[me.id]) return { ok: true };
-      append_(sh, [[hid, me.id, me.name, label, stamp_(nowMs_()), ""]]);
-      return { ok: true };
-    }
-    // 조치 완료 — 판 3의 조치 필요 글에서 작성자·받는 사람만, 글마다 한 건(같은 잠금 안이라 동시에 눌러도 한 건). 옛 글은 새로 받지 않음(설계 표 16)
-    if (acc.v !== 3 || acc.bad) return bad_("이 글에는 조치 완료를 적지 않습니다");
-    if (h.need !== "예") return bad_("조치 필요 글이 아닙니다");
-    if (!mine && !rcpt) return bad_("작성자와 받는 사람만 조치 완료를 적습니다");
+    // 순서: 볼 수 있는지 → 권한 → 취소된 글(ok·gone, 쓰지 않음) → 중복 — 판 3 받는 사람만(옛 글은 작성자만 보므로 확인할 사람이 없음 — 결정 13)
+    if (acc.mine) return bad_("내 글은 확인하지 않습니다");
+    if (!(acc.v === 3 && !acc.bad && acc.all.indexOf(me.id) >= 0)) return bad_("받는 사람만 확인합니다");
     if (h.st !== "정상") return { ok: true, gone: true };
-    if (rc.done) return { ok: true, done: rc.done };
-    var rec = { sid: me.id, name: me.name, at: stamp_(nowMs_()), memo: memo.trim() };
-    append_(sh, [[hid, me.id, me.name, label, rec.at, rec.memo]]);
-    return { ok: true, done: rec };
+    if (recs_(h, acc, x).ackBy[me.id]) return { ok: true };
+    append_(sh, [[hid, me.id, me.name, labelOf_("ack"), stamp_(nowMs_()), ""]]);
+    return { ok: true };
   });
+}
+
+// ── 조치·끝내기(판 4 — 받는 사람마다 한 건, 작성자는 끝냄, 연결될 때 바로 — 결정 5·12·13) ─────────
+
+// 새 조치·끝내기 내용 — 문자열, 앞뒤 빈칸을 뺀 1~200자(옛 빈 메모 읽기와 따로 — 규칙 v)
+function memoOf_(v) {
+  if (typeof v !== "string") return null;
+  var m = v.trim();
+  return m && m.length <= HO.MEMO_MAX ? m : null;
+}
+
+// 조치 사진 — 머리의 장마다 크기·지문 + 본문(장마다 base64를 "."로 이음). 파일을 만들기 전에 모두 검사(장수·크기·합계·길이·실제 바이트·지문·JPEG 머리)
+function photosOf_(meta, rest) {
+  if (meta === undefined || (Array.isArray(meta) && !meta.length)) return rest === null ? { ok: true, list: [] } : bad_("사진 형식이 맞지 않습니다");
+  if (!Array.isArray(meta) || meta.length > HO.PHOTO_COUNT) return bad_("사진은 3장까지입니다");
+  if (typeof rest !== "string") return bad_("사진 형식이 맞지 않습니다");
+  var parts = rest.split("."), list = [], total = 0;
+  if (parts.length !== meta.length) return bad_("사진 형식이 맞지 않습니다");
+  for (var i = 0; i < meta.length; i++) {
+    var m = meta[i];
+    if (!isObj_(m) || typeof m.size !== "number" || Math.floor(m.size) !== m.size || m.size < 3 || m.size > HO.PHOTO_MAX) return bad_("사진은 한 장 1.5MB까지입니다");
+    if (typeof m.sha !== "string" || !SHA_RE.test(m.sha)) return bad_("사진 지문 형식이 맞지 않습니다");
+    if (parts[i].length !== 4 * Math.ceil(m.size / 3) || !B64_RE.test(parts[i])) return bad_("사진 내용이 맞지 않습니다 — 다시 골라 주세요");
+    var bytes;
+    try { bytes = Utilities.base64Decode(parts[i]); } catch (e) { bytes = null; }
+    if (!bytes || bytes.length !== m.size || hex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes)) !== m.sha) return bad_("사진 내용이 맞지 않습니다 — 다시 골라 주세요");
+    if ((bytes[0] & 255) !== 255 || (bytes[1] & 255) !== 216 || (bytes[2] & 255) !== 255) return bad_("사진(JPEG)만 붙일 수 있습니다");
+    total += m.size;
+    list.push({ size: m.size, sha: m.sha, bytes: bytes });
+  }
+  return total <= HO.PHOTO_MAX * HO.PHOTO_COUNT ? { ok: true, list: list } : bad_("사진이 너무 큽니다");
+}
+
+// 요청 기록 값 — 요청 번호 + 입력 지문(종류·글·정리한 내용·사진 지문 순서). 같은 요청 번호에 같은 입력일 때만 재전송으로 봄(규칙 w)
+function actRid_(rq, kind, hid, memo, list) {
+  return rq + "." + check_([kind, hid, memo, list.map(function (p) { return p.sha; }).join(",")]);
+}
+
+// 조치·끝내기 공통 검사(잠금 안, 확정 직전에도 다시) — 순서: 사감 → 볼 수 있는지 → 역할 → 조치 필요 → 취소된 글(ok·gone) → 같은 사람 기록
+// (같은 요청이면 성공·다르면 conflict — 끝남 거절보다 먼저) → 끝남. 통과하면 go와 읽은 것
+function writeState_(me, code, hid, kind, rid) {
+  if (!sameStaff_(code, me)) return { res: { ok: false, error: "auth" } };
+  var f = findHo_(sheet_("인계"), hid), sh = sheet_("확인");
+  var h = f && !f.dup ? hoOf_(f.r) : null, x = h ? index_(rows_(sh, 8))[hid] || empty_() : null, acc = h ? access_(h, x, me.id) : null;
+  if (!acc) return { res: bad_("없는 글입니다") };
+  var v3 = acc.v === 3 && !acc.bad;
+  if (kind === "act") {
+    if (acc.mine) return { res: bad_("작성자는 [끝내기]를 씁니다") };
+    if (!v3 || acc.all.indexOf(me.id) < 0) return { res: bad_("받는 사람만 조치를 적습니다") };
+  } else {
+    if (!acc.mine) return { res: { ok: false, error: "forbidden", message: "작성자만 끝낼 수 있습니다" } };
+    if (!v3) return { res: bad_("이 글은 끝낼 수 없습니다") };
+  }
+  if (h.need !== "예") return { res: bad_("조치 필요 글이 아닙니다") };
+  var rc = recs_(h, acc, x), sm = staffMap_(staffTable_());
+  var item = function () { return item_(h, acc, rc, sm, me.id); };
+  var had = kind === "act" ? rc.doneBy[me.id] : rc.close;
+  // 취소된 글 — 쓰지 않음(gone). 앞서 확정된 같은 요청의 재전송이면 saved로 알림(응답을 잃은 뒤 글이 취소돼도 앱이 적은 내용을 정리 — 감사 지적)
+  if (h.st !== "정상") return { res: had && had.rid === rid ? { ok: true, gone: true, saved: true } : { ok: true, gone: true } };
+  if (had) return { res: had.rid === rid ? { ok: true, item: item() } : { ok: false, error: "conflict", message: kind === "act" ? "이미 조치가 기록돼 있습니다" : "이미 끝낸 글입니다", item: item() } };
+  if (rc.close) return { res: { ok: false, error: "closed", message: "작성자가 끝낸 글입니다", item: item() } };
+  if (kind === "close" && rc.closed) return { res: { ok: false, error: "closed", message: "받는 사람이 모두 조치해 이미 끝난 글입니다", item: item() } };
+  // 지금 쓸 줄이 채택될 수 있을 때만(글 시각이 올바르고 지금보다 앞, 이름 길이 — recs_와 같은 기준, 감사 지적)
+  var t0 = stampMs_(h.at);
+  if (isNaN(t0) || t0 > nowMs_() || !me.name || me.name.length > HO.NAME_MAX) return { res: bad_("글 기록이 맞지 않아 적지 못했습니다 — 운영자에게 알려 주세요") };
+  return { go: true, h: h, x: x, rc: rc, sh: sh, sm: sm };
+}
+
+// 확정 — 사진이 모두 사진 폴더 안에 살아 있고 신원(글·사람·요청·자리·지문)이 맞을 때만, 한 번의 범위 쓰기로 [확인(내 확인이 없을 때만), 조치] 또는 [끝냄]
+function commit_(me, st, kind, memo, ids, rid, rq, list) {
+  var pf = ids.length ? photoFolder_() : null;
+  for (var i = 0; i < ids.length; i++) {
+    var f = livePhoto_(pf, ids[i]), ap = f ? f.appProperties : null;
+    if (!ap || ap.hid !== st.h.id || ap.by !== me.id || ap.req !== rq || ap.n !== String(i) || ap.sha !== list[i].sha || Number(f.size) !== list[i].size) return bad_("올린 사진을 확인하지 못했습니다 — 사진을 다시 골라 주세요");
+  }
+  var at = stamp_(nowMs_()), rows = [];
+  if (kind === "act") {
+    if (!st.rc.ackBy[me.id]) rows.push([st.h.id, me.id, me.name, labelOf_("ack"), at, "", "", ""]);
+    rows.push([st.h.id, me.id, me.name, labelOf_("done"), at, memo, ids.join(","), rid]);
+  } else rows.push([st.h.id, me.id, me.name, labelOf_("close"), at, memo, "", rid]);
+  append_(st.sh, rows);
+  var x = index_(rows_(st.sh, 8))[st.h.id] || empty_(), acc = access_(st.h, x, me.id), rc = recs_(st.h, acc, x);
+  // 쓴 줄이 실제로 채택됐을 때만 성공(같은 요청 번호·지문의 기록이 그 사람의 조치·끝냄으로 읽힘 — 감사 지적)
+  var mine = kind === "act" ? rc.doneBy[me.id] : rc.close;
+  if (!mine || mine.rid !== rid) return bad_("적은 기록을 확인하지 못했습니다 — 운영자에게 알려 주세요");
+  return { ok: true, item: item_(st.h, acc, rc, st.sm, me.id) };
+}
+
+// 조치(받는 사람) — ① 잠금: 기록·끝남 먼저, (글, 사람) 예약·파일 작업 자리(공간 예약) ② 잠금 밖: 사진 만들기 ③ 잠금: 모두 다시 검사하고 확정.
+// 사진이 없으면 ①의 같은 잠금에서 바로 확정. 다른 요청의 예약이 살아 있으면 busy(같은 사람이 두 기기·두 탭에서 동시에 — 규칙 w)
+function act_(me, code, d, rest) {
+  if (!isObj_(d)) return bad_("조치 형식이 맞지 않습니다");
+  var hid = d.id, rq = d.req, memo = memoOf_(d.memo);
+  if (typeof hid !== "string" || !HID_RE.test(hid)) return bad_("글 번호 형식이 맞지 않습니다");
+  if (typeof rq !== "string" || !PUT_ID_RE.test(rq)) return bad_("요청 번호 형식이 맞지 않습니다");
+  if (memo === null) return bad_("조치 내용을 1~200자로 적어 주세요");
+  var ph = photosOf_(d.photos, rest);
+  if (!ph.ok) return ph;
+  var rid = actRid_(rq, "조치", hid, memo, ph.list), cache = CacheService.getScriptCache(), rk = "act:" + hid + ":" + me.id;
+  var bytes = ph.list.reduce(function (a, p) { return a + p.size; }, 0), slot = null, mark = Utilities.getUuid(), st = { made: 0 };
+  var g = locked_(function () {
+    var st = writeState_(me, code, hid, "act", rid);
+    if (!st.go) return st.res;
+    var cur = cache.get(rk);
+    if (cur && slotUntil_(String(cur).split("|")[1]) > nowMs_()) return busy_("앞선 보내기가 아직 끝나지 않았습니다 — 잠시 뒤 다시 누르세요");
+    if (!ph.list.length) return commit_(me, st, "act", memo, [], rid, rq, []);
+    var s = takeSlot_(cache, me, bytes);
+    if (!s.ok) return s;
+    slot = s.slot;
+    cache.put(rk, mark + "|" + (nowMs_() + HO.SLOT_MS), HO.SLOT_MS / 1000);
+    return { ok: true, wait: true };
+  });
+  if (!g.wait) return g;
+  var r = null;
+  try {
+    var made = putPhotos_(me, hid, rq, ph.list, slot, st);
+    r = !made.ok ? made : locked_(function () {
+      var st = writeState_(me, code, hid, "act", rid);
+      if (!st.go) return st.res;
+      // 확정 직전 예약이 아직 이 요청 것인지 — 캐시가 예약을 일찍 비워 다른 기기의 같은 조치가 겹쳤으면 쓰지 않음(결정 17, 감사 지적)
+      var cur = cache.get(rk);
+      if (!cur || String(cur).split("|")[0] !== mark) return busy_("다른 보내기와 겹쳤습니다 — 잠시 뒤 다시 누르세요");
+      return commit_(me, st, "act", memo, made.ids, rid, rq, ph.list);
+    });
+  } finally {
+    locked_(function () { var cur = cache.get(rk); if (cur && String(cur).split("|")[0] === mark) cache.remove(rk); freeSlot_(cache, me, slot, st.made); return { ok: true }; }, true);
+  }
+  return r;
+}
+
+// 끝내기(검증된 작성자) — 내용 필수·사진 없음, 한 잠금에서 검사와 확정
+function close_(me, code, d) {
+  if (!isObj_(d)) return bad_("끝내기 형식이 맞지 않습니다");
+  var hid = d.id, rq = d.req, memo = memoOf_(d.memo);
+  if (typeof hid !== "string" || !HID_RE.test(hid)) return bad_("글 번호 형식이 맞지 않습니다");
+  if (typeof rq !== "string" || !PUT_ID_RE.test(rq)) return bad_("요청 번호 형식이 맞지 않습니다");
+  if (memo === null) return bad_("끝내는 내용을 1~200자로 적어 주세요");
+  if (d.photos !== undefined) return bad_("끝내기에는 사진을 붙이지 않습니다");
+  var rid = actRid_(rq, "끝냄", hid, memo, []);
+  return locked_(function () {
+    var st = writeState_(me, code, hid, "close", rid);
+    return st.go ? commit_(me, st, "close", memo, [], rid, rq, []) : st.res;
+  });
+}
+
+// 사진 만들기(잠금 밖) — 장마다 신원 {k, hid, by, req, n, sha}. 같은 요청 번호로 이미 만든 장(같은 자리·지문, 사진 폴더 안·휴지통 아님, 실제 내용의
+// 지문까지 같음)은 다시 쓰고 없는 장만 새로. 찾기는 ① 요청 번호 검색을 끝까지(다 못 읽으면 만들지 않음) ② 장마다 미리 받아 둔 파일 번호(캐시 6시간 —
+// 검색이 새 파일을 늦게 보여 주거나 만들기 응답을 잃어도 같은 번호로 다시 만들어 겹치지 않음, 드라이브는 이미 있는 번호의 만들기를 거절). 같은 자리에
+// 다른 사진·다른 글·다른 사람이면 거절, 앞서 만든 장이 지워졌거나 옮겨졌거나 내용이 바뀌었으면 거절(되살리지 않음). 감사 지적 — 캐시가 번호를 일찍
+// 비우고 검색도 늦으면 겹칠 수 있음(결정 17 한계)
+function putPhotos_(me, hid, rq, list, slot, st) {
+  var pf = photoFolder_();
+  if (!pf) return bad_("사진 폴더가 준비되지 않았습니다 — 운영자에게 알려 주세요");
+  var fs = [], tok = "", pages = 0;
+  do {
+    var opt = { q: appQ_() + " and " + propQ_("k", "act") + " and " + propQ_("req", rq), pageSize: 50, fields: "nextPageToken,files(id,size,parents,trashed,appProperties)" };
+    if (tok) opt.pageToken = tok;
+    var res = Drive.Files.list(opt);
+    fs = fs.concat(res.files || []);
+    tok = res.nextPageToken || "";
+  } while (tok && ++pages < 20);
+  if (tok) return busy_("앞서 올린 사진을 다 확인하지 못했습니다 — 잠시 뒤 다시 누르세요");
+  var cache = CacheService.getScriptCache(), pk = "phid:" + rq;
+  var plan = String(cache.get(pk) || "").split(",").filter(function (x) { return FID_RE.test(x); });
+  if (plan.length !== list.length) plan = [];
+  var other = bad_("같은 요청 번호로 다른 사진을 보냈습니다 — 사진을 다시 골라 주세요");
+  var gone = bad_("앞서 올린 사진을 운영자가 지웠거나 옮겼거나 바꿨습니다 — 사진을 다시 골라 주세요");
+  function mine(f, n) { var ap = f.appProperties; return !!ap && ap.k === "act" && ap.req === rq && ap.n === String(n) && ap.hid === hid && ap.by === me.id && ap.sha === list[n].sha; }
+  function alive(f, n) { return !f.trashed && (f.parents || []).indexOf(pf) >= 0 && Number(f.size) === list[n].size && sameBytes_(f.id, list[n]); }
+  var ids = [], need = [];
+  for (var n = 0; n < list.length; n++) {
+    var same = fs.filter(function (f) { return f.appProperties && f.appProperties.n === String(n); });
+    if (plan.length && !same.some(function (f) { return f.id === plan[n]; })) {
+      var pfile = photoMeta_(plan[n]);
+      if (pfile) same.push(pfile);
+    }
+    if (same.some(function (f) { return !mine(f, n); })) return other;
+    if (!same.length) { need.push(n); continue; }
+    // 살아 있는 장이 여럿이면(검색·번호 두 길로 같은 장을 만든 옛 시도) 번호가 앞선 것 하나
+    var live = same.filter(function (f) { return !f.trashed && (f.parents || []).indexOf(pf) >= 0; }).sort(function (x, y) { return x.id < y.id ? -1 : x.id > y.id ? 1 : 0; })[0];
+    if (!live || !alive(live, n)) return gone;
+    ids[n] = String(live.id);
+  }
+  if (need.length) {
+    var sp = space_(need.reduce(function (t, k) { return t + list[k].size; }, 0), slot);
+    if (!sp.ok) return sp;
+    if (!plan.length) {
+      plan = ((Drive.Files.generateIds({ count: list.length, space: "drive", type: "files" }) || {}).ids || []).map(String);
+      if (plan.length !== list.length || !plan.every(function (x) { return FID_RE.test(x); })) throw new Error("드라이브 파일 번호를 받지 못했습니다");
+      cache.put(pk, plan.join(","), 21600);
+    }
+    for (var j = 0; j < need.length; j++) {
+      var k = need[j];
+      st.made += list[k].size;
+      try {
+        Drive.Files.create({
+          id: plan[k], name: hid + "-" + me.id + "-" + (k + 1) + ".jpg", parents: [pf],
+          appProperties: { k: "act", hid: hid, by: me.id, req: rq, n: String(k), sha: list[k].sha },
+          description: "조치 사진 " + me.name + "(" + me.id + ") · 글 " + hid + " · " + stamp_(nowMs_()).slice(0, 16).replace("T", " ")
+        }, Utilities.newBlob(list[k].bytes, "image/jpeg", "photo.jpg"), { fields: "id" });
+      } catch (e) {
+        // 같은 번호로 앞서 만든 장이 있으면(드라이브가 거절) 그 장이 이 사진일 때만 씀, 없으면 원래 오류
+        var ex = photoMeta_(plan[k]);
+        if (!ex) throw e;
+        if (!mine(ex, k)) return other;
+        if (ex.trashed || (ex.parents || []).indexOf(pf) < 0 || !alive(ex, k)) return gone;
+      }
+      ids[k] = plan[k];
+    }
+  }
+  return { ok: true, ids: ids };
+}
+
+// 파일 정보(없으면 null) — 사진 만들기의 미리 받은 번호 확인용
+function photoMeta_(id) {
+  try { return Drive.Files.get(id, { fields: "id,size,parents,trashed,appProperties" }); } catch (e) { if (notFound_(e)) return null; throw e; }
+}
+
+// 드라이브의 실제 내용이 그 사진(크기·지문)인지
+function sameBytes_(id, p) {
+  var m = driveMedia_(id);
+  return !!m && m.length === p.size && hex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, m)) === p.sha;
+}
+
+// 사진 열람 — 정상 글, 검증된 작성자 또는 받는 사람(처음 + 맞는 더함 — "전체" 글을 뒤에 들어온 팀원은 아님), 채택된 조치의 사진 칸에 있고
+// 드라이브 파일의 폴더·종류·글이 맞으며 그 파일을 만든 사람의 채택된 조치에 들어 있을 때만(규칙 u — 시트에서 남의 조치 줄에 같은 번호를 넣어도
+// 만든 사람의 줄로만 봄). 어느 것이든 아니면 같은 "사진이 없습니다"(글이 있는지 드러내지 않음)
+function photoCheck_(me, hid, fid, pf) {
+  var none = bad_("사진이 없습니다");
+  var f = findHo_(sheet_("인계"), hid);
+  if (!f || f.dup) return none;
+  var h = hoOf_(f.r);
+  if (h.st !== "정상") return none;
+  var x = index_(rows_(sheet_("확인"), 8))[hid] || empty_(), s = shape_(h, x);
+  if (s.v !== 3 || s.bad || !(s.owner === me.id || s.all.indexOf(me.id) >= 0)) return none;
+  var ds = recs_(h, s, x).dones.filter(function (e) { return e.ph.indexOf(fid) >= 0; });
+  if (!ds.length) return none;
+  var file = livePhoto_(pf, fid);
+  if (!file || file.appProperties.hid !== hid || !ds.some(function (e) { return e.sid === file.appProperties.by; })) return none;
+  return { ok: true, size: Number(file.size), sha: String(file.appProperties.sha || "") };
+}
+
+// 사진 받기 — 시간 칸은 시작할 때 정함, 열람 확인 → 드라이브 읽기(읽은 바이트의 지문이 만든 때 적은 지문과 같을 때만 — 같은 파일 번호에 운영자가
+// 새 버전을 올렸으면 보내지 않음, 감사 지적) → 마지막 잠금 하나에서 자리 풀기·사감·열람·파일 재확인·받은 양 기록·응답 만들기(이 잠금을 나온 뒤에는
+// 다른 잠금을 기다리지 않고 바로 응답 — 재확인과 응답 사이에 글 취소가 끼지 않게, 감사 지적. 결정 15). 자리는 공용 파일 받기와 함께
+function photoGet_(me, code, d) {
+  if (!isObj_(d) || typeof d.id !== "string" || !HID_RE.test(d.id) || typeof d.fid !== "string" || !FID_RE.test(d.fid)) return bad_("사진 번호 형식이 맞지 않습니다");
+  var pf = photoFolder_();
+  if (!pf) return bad_("사진이 없습니다");
+  var cache = CacheService.getScriptCache(), hk = hourKey_(me), slot = null, freed = false;
+  var g = locked_(function () {
+    if (gotHour_(cache, hk) >= HO.HOUR_BYTES) return busy_("한 시간에 받을 수 있는 양(300MB)을 다 썼습니다 — 다음 정시 뒤에 받으세요");
+    var s = takeSlot_(cache, me, 0);
+    if (!s.ok) return s;
+    slot = s.slot;
+    return { ok: true };
+  });
+  if (!g.ok) return g;
+  var r = null;
+  try {
+    var c = photoCheck_(me, d.id, d.fid, pf);
+    if (!c.ok) r = c;
+    else {
+      var m = driveMedia_(d.fid);
+      if (!m) r = bad_("사진이 없습니다");
+      else {
+        if (m.length !== c.size) throw new Error("드라이브 읽기 크기가 다릅니다");
+        var same = hex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, m)) === c.sha;
+        r = locked_(function () {
+          freeSlot_(cache, me, slot);
+          freed = true;
+          if (!same) return bad_("사진이 없습니다");
+          if (!sameStaff_(code, me)) return { ok: false, error: "auth" };
+          var c2 = photoCheck_(me, d.id, d.fid, pf);
+          if (!c2.ok) return c2;
+          if (c2.size !== m.length || c2.sha !== c.sha) return bad_("사진이 없습니다");
+          if (!billGet_(cache, hk, m.length)) return busy_("한 시간에 받을 수 있는 양(300MB)을 넘습니다 — 다음 정시 뒤에 받으세요");
+          return { ok: true, size: m.length, b64: Utilities.base64Encode(m) };
+        });
+      }
+    }
+  } finally {
+    if (!freed) locked_(function () { freeSlot_(cache, me, slot); return { ok: true }; }, true);
+  }
+  return r;
 }
 
 // 받는 사람 더하기 — 작성자만, 판 3·정상·범위 "전체"가 아닌 글. `확인` 탭에 "더함" 한 줄만 씀(받는 사람 칸은 처음 값 그대로 — 한 번 쓰기라 반쪽이 없음,
@@ -247,7 +530,7 @@ function addto_(me, code, d) {
   return locked_(function () {
     if (!sameStaff_(code, me)) return { ok: false, error: "auth" };
     var f = findHo_(sheet_("인계"), hid), sh = sheet_("확인");
-    var h = f && !f.dup ? hoOf_(f.r) : null, x = h ? index_(rows_(sh, 6))[hid] || empty_() : null, acc = h ? access_(h, x, me.id) : null;
+    var h = f && !f.dup ? hoOf_(f.r) : null, x = h ? index_(rows_(sh, 8))[hid] || empty_() : null, acc = h ? access_(h, x, me.id) : null;
     if (!acc) return bad_("없는 글입니다");
     // 볼 수 있는지 → 작성자 → 취소된 글(ok·gone, 쓰지 않음 — 앱은 "더했습니다"라고 하지 않음) — 삭제와 같은 순서
     if (!acc.mine) return { ok: false, error: "forbidden", message: "작성자만 받는 사람을 더할 수 있습니다" };
@@ -255,18 +538,18 @@ function addto_(me, code, d) {
     var staff = staffTable_(), sm = staffMap_(staff);
     for (var i = 0; i < acc.adds.length; i++) {
       if (acc.adds[i].req !== rq) continue;
-      return acc.adds[i].ids.join(",") === idsS ? { ok: true, item: item_(h, acc, recs_(h, acc, x), sm) } : bad_("같은 요청 번호로 다른 팀원을 더했습니다 — 다시 골라 주세요");
+      return acc.adds[i].ids.join(",") === idsS ? { ok: true, item: item_(h, acc, recs_(h, acc, x), sm, me.id) } : bad_("같은 요청 번호로 다른 팀원을 더했습니다 — 다시 골라 주세요");
     }
     if (acc.v !== 3 || acc.bad) return bad_("받는 사람을 더할 수 없는 글입니다");
     if (h.scope === "전체") return bad_("전체 글은 이미 팀원 모두가 봅니다");
     if (ids.some(function (y) { return y === me.id || !sm[y] || !sm[y].on; })) return bad_("더할 수 없는 팀원이 있습니다 — 다시 골라 주세요");
     if (ids.some(function (y) { return acc.all.indexOf(y) >= 0; })) return bad_("이미 받는 사람인 팀원이 있습니다 — 다시 골라 주세요");
-    if (acc.all.length + ids.length > HO.TO_MAX) return bad_("받는 사람은 20명까지입니다");
+    if (acc.all.length - acc.to.length + ids.length > HO.TO_MAX) return bad_("더하는 사람은 모두 20명까지입니다");
     var at = stamp_(nowMs_()), check = addCheck_(hid, me.id, rq, idsS);
     append_(sh, [[hid, me.id, me.name, "더함", at, rq + "|" + idsS + "|" + check]]);
     x.adds.push({ by: me.id, at: at, req: rq, ids: idsS, check: check });
     var acc2 = access_(h, x, me.id);
-    return { ok: true, item: item_(h, acc2, recs_(h, acc2, x), sm) };
+    return { ok: true, item: item_(h, acc2, recs_(h, acc2, x), sm, me.id) };
   });
 }
 
@@ -278,7 +561,7 @@ function withdraw_(me, code, d) {
   return locked_(function () {
     if (!sameStaff_(code, me)) return { ok: false, error: "auth" };
     var sh = sheet_("인계"), f = findHo_(sh, hid), h = f && !f.dup ? hoOf_(f.r) : null;
-    var acc = h ? access_(h, index_(rows_(sheet_("확인"), 6))[hid] || empty_(), me.id) : null;
+    var acc = h ? access_(h, index_(rows_(sheet_("확인"), 8))[hid] || empty_(), me.id) : null;
     if (!acc) return bad_("없는 글입니다");
     if (!acc.mine) return { ok: false, error: "forbidden", message: "작성자만 취소할 수 있습니다" };
     if (h.st === "취소") return { ok: true };
@@ -323,14 +606,20 @@ function shape_(h, x) {
   if (h.ver === "2" && !h.scope && !h.toRaw && !h.urgent && !h.need && h.check.indexOf(".") < 0) return { v: 2, owner: owner, to: [], all: [], adds: [] };
   var to = recipientsOf_(h);
   if (!to) return { v: 3, bad: true, owner: owner, to: [], all: [], adds: [] };
-  var all = to.slice(), adds = [], seen = Object.create(null);
+  var all = to.slice(), adds = [], seen = Object.create(null), t0 = stampMs_(h.at);
   if (h.scope !== "전체") {
     x.adds.forEach(function (a) {
       if (a.by !== owner || seen[a.req] || !REQ_RE.test(a.req) || a.check !== addCheck_(h.id, h.sid, a.req, a.ids)) return;
+      // 더함 시각이 올바르고 글보다 뒤인 줄만(시각이 깨진 줄은 받는 사람을 늘리지 않음 — 목록·조치·사진·정리가 같은 명단, 감사 지적)
+      var t = stampMs_(a.at);
+      if (isNaN(t) || isNaN(t0) || t < t0) return;
       var ids = idList_(a.ids.split(","), HO.TO_MAX);
       if (!ids || !ids.length || ids.join(",") !== a.ids) return;
+      // 더한 사람은 처음 명단과 따로 20명까지(설계 4) — 넘게 하는 줄은 통째로 받지 않음(더하기 요청과 같은 기준)
+      var fresh = ids.filter(function (y) { return y !== owner && all.indexOf(y) < 0; });
+      if (all.length - to.length + fresh.length > HO.TO_MAX) return;
       seen[a.req] = true;
-      ids.forEach(function (y) { if (y !== owner && all.indexOf(y) < 0) all.push(y); });
+      fresh.forEach(function (y) { all.push(y); });
       adds.push({ req: a.req, at: a.at, ids: ids });
     });
   }
@@ -348,41 +637,67 @@ function access_(h, x, meId) {
 // 확인·조치 완료 기록 — 권한이 있던 사람(확인은 받는 사람, 조치 완료는 작성자도)·맞는 시각(글보다 뒤)·이름·메모 길이인 줄만.
 // 확인은 사람마다 가장 이른 한 줄, 조치 완료는 가장 이른 한 건(같은 시각이면 시트에서 앞 줄 — 감사 지적). 옛 글·깨진 글은 기록을 붙이지 않음
 function recs_(h, s, x) {
-  var out = { acks: [], ackBy: Object.create(null), done: null };
+  // rev — 이 글의 확인 탭 기록 수(줄은 더해지기만 함 — 앱이 늦게 온 쓰기 응답으로 더 최신 항목을 덮지 않게, 감사 지적)
+  var out = { acks: [], ackBy: Object.create(null), dones: [], doneBy: Object.create(null), close: null, closed: false, rev: x.acks.length + x.dones.length + x.closes.length + x.adds.length };
   if (s.v !== 3 || s.bad) return out;
   var t0 = stampMs_(h.at);
   if (isNaN(t0)) return out;
   function good(r) { var t = stampMs_(r.at); return !isNaN(t) && t >= t0 && !!r.name && r.name.length <= HO.NAME_MAX ? t : NaN; }
   function early(a, b) { return a.t - b.t || a.i - b.i; }
-  x.acks.map(function (a) { return { r: a, t: good(a), i: a.i }; })
-    .filter(function (e) { return !isNaN(e.t) && e.r.sid !== s.owner && s.all.indexOf(e.r.sid) >= 0; }).sort(early)
-    .forEach(function (e) { if (!out.ackBy[e.r.sid]) { out.ackBy[e.r.sid] = true; out.acks.push({ sid: e.r.sid, name: e.r.name, at: e.r.at }); } });
-  var ds = x.dones.map(function (d) { return { r: d, t: good(d), i: d.i }; })
-    .filter(function (e) { return !isNaN(e.t) && e.r.memo.length <= HO.MEMO_MAX && (e.r.sid === s.owner || s.all.indexOf(e.r.sid) >= 0); }).sort(early);
-  if (ds.length) out.done = { sid: ds[0].r.sid, name: ds[0].r.name, at: ds[0].r.at, memo: ds[0].r.memo };
+  function pick(rs, ok) { return rs.map(function (r) { return { r: r, t: good(r), i: r.i }; }).filter(function (e) { return !isNaN(e.t) && ok(e.r); }).sort(early); }
+  function rcpt(r) { return r.sid !== s.owner && s.all.indexOf(r.sid) >= 0; }
+  pick(x.dones, function (r) { return rcpt(r) && r.memo.length <= HO.MEMO_MAX; }).forEach(function (e) {
+    if (out.doneBy[e.r.sid]) return;
+    var d = { sid: e.r.sid, name: e.r.name, at: e.r.at, memo: e.r.memo, ph: phIds_(e.r.ph), rid: e.r.rid };
+    out.doneBy[e.r.sid] = d;
+    out.dones.push(d);
+  });
+  // 옛 판 받는 사람 조치에 확인 줄이 없으면 조치 시각을 확인으로(작성자에겐 붙이지 않음)
+  var acks = pick(x.acks, rcpt);
+  out.dones.forEach(function (d) {
+    if (!acks.some(function (e) { return e.r.sid === d.sid; })) acks.push({ r: { sid: d.sid, name: d.name, at: d.at }, t: stampMs_(d.at), i: -1 });
+  });
+  acks.sort(early).forEach(function (e) { if (!out.ackBy[e.r.sid]) { out.ackBy[e.r.sid] = true; out.acks.push({ sid: e.r.sid, name: e.r.name, at: e.r.at }); } });
+  // 끝냄 — 검증된 작성자의 "끝냄" 또는 옛 판 "조치 완료" 중 가장 이른 한 건
+  var cl = pick(x.dones.concat(x.closes), function (r) { return !!s.owner && r.sid === s.owner && r.memo.length <= HO.MEMO_MAX; });
+  if (cl.length) out.close = { sid: cl[0].r.sid, name: cl[0].r.name, at: cl[0].r.at, memo: cl[0].r.memo, rid: cl[0].r.rid };
+  out.closed = !!out.close || (s.all.length > 0 && s.all.every(function (y) { return !!out.doneBy[y]; }));
   return out;
 }
 
-function isOpen_(h, s, rc) { return s.v === 3 && !s.bad && h.need === "예" && !rc.done; }
+// 조치 줄의 사진 칸 — 파일 번호를 쉼표로, 3장까지·겹침 없음. 하나라도 모양이 틀리면 사진 없음(그 칸 전체를 믿지 않음)
+function phIds_(v) {
+  var s = String(v || "").trim();
+  if (!s) return [];
+  var a = s.split(",");
+  if (a.length > HO.PHOTO_COUNT || a.some(function (y, i) { return !FID_RE.test(y) || a.indexOf(y) !== i; })) return [];
+  return a;
+}
+
+// 미조치 — 판 3 정상 모양·조치 필요·끝나지 않음(끝남은 기록만으로 — 결정 12). 깨진 글은 미조치로 보지 않지만 정리도 하지 않음(cleanup_)
+function isOpen_(h, s, rc) { return s.v === 3 && !s.bad && h.need === "예" && !rc.closed; }
 
 function byAt_(a, b) { return a.h.at < b.h.at ? 1 : a.h.at > b.h.at ? -1 : 0; }
 
 // 목록 항목 — 받는 사람은 이름과 지금 "사용"인지(표시용), 확인·조치 완료는 recs_가 고른 것
-function item_(h, acc, rc, sm) {
-  var v3 = acc.v === 3 && !acc.bad;
+function item_(h, acc, rc, sm, meId) {
+  var v3 = acc.v === 3 && !acc.bad, see = !!acc.mine || acc.all.indexOf(meId) >= 0;
   return {
     id: h.id, at: h.at, date: h.date, time: h.time, place: h.place, sid: h.sid, name: h.name, body: h.body,
     v: acc.v, bad: !!acc.bad, scope: v3 ? h.scope : "", urgent: v3 && h.urgent === "예", need: v3 && h.need === "예",
     to: acc.all.map(function (y) { var s = sm[y]; return { id: y, name: s ? s.name : "", on: !!(s && s.on) }; }),
     adds: acc.adds.map(function (a) { return { at: a.at, ids: a.ids }; }),
-    acks: rc.acks.slice(), done: rc.done
+    acks: rc.acks.slice(),
+    // 조치 사진 번호는 사진을 볼 수 있는 사람(작성자·받는 사람)에게만 — 그 밖엔 빈 목록(규칙 u)
+    dones: rc.dones.map(function (d) { return { sid: d.sid, name: d.name, at: d.at, memo: d.memo, ph: see ? d.ph.slice() : [] }; }),
+    close: rc.close ? { sid: rc.close.sid, name: rc.close.name, at: rc.close.at, memo: rc.close.memo } : null, rev: rc.rev
   };
 }
 
 // 글 하나의 목록 항목(올리기 응답) — 확인 탭을 다시 읽어 목록과 같은 모양으로
 function itemFor_(h, me, staff) {
-  var x = index_(rows_(sheet_("확인"), 6))[h.id] || empty_(), acc = access_(h, x, me.id);
-  return acc ? item_(h, acc, recs_(h, acc, x), staffMap_(staff || staffTable_())) : null;
+  var x = index_(rows_(sheet_("확인"), 8))[h.id] || empty_(), acc = access_(h, x, me.id);
+  return acc ? item_(h, acc, recs_(h, acc, x), staffMap_(staff || staffTable_()), me.id) : null;
 }
 
 // 확인 탭 → 글마다 확인·조치 완료 후보(시트 줄 순서 i)·더함 줄 — 고르기·검사는 recs_·shape_가
@@ -393,8 +708,9 @@ function index_(rs) {
     if (!HID_RE.test(hid) || !SID_RE.test(sid)) continue;
     var x = m[hid] || (m[hid] = empty_());
     if (kind === "확인") x.acks.push({ sid: sid, name: unguard_(a[2]).trim(), at: at, i: i });
-    else if (kind === "조치 완료") x.dones.push({ sid: sid, name: unguard_(a[2]).trim(), at: at, memo: unguard_(a[5]).trim(), i: i });
-    else if (kind === "더함") {
+    else if (kind === "조치 완료" || kind === "끝냄") {
+      (kind === "끝냄" ? x.closes : x.dones).push({ sid: sid, name: unguard_(a[2]).trim(), at: at, memo: unguard_(a[5]).trim(), ph: String(a[6] == null ? "" : a[6]).trim(), rid: String(a[7] == null ? "" : a[7]).trim(), i: i });
+    } else if (kind === "더함") {
       var p = String(a[5]).trim().split("|");
       if (p.length === 3) x.adds.push({ by: sid, at: at, req: p[0], ids: p[1], check: p[2] });
     }
@@ -402,7 +718,7 @@ function index_(rs) {
   return m;
 }
 
-function empty_() { return { acks: [], dones: [], adds: [] }; }
+function empty_() { return { acks: [], dones: [], closes: [], adds: [] }; }
 
 // 인계 탭에서 같은 글 번호가 여러 줄이면 그 번호들(시트에서 A열을 복사한 경우 — 기록을 어느 글에도 붙이지 않음, 감사 지적)
 function dupIds_(ho) {
@@ -552,7 +868,7 @@ function filePut_(me, code, d, rest) {
   var fid = folder_();
   if (!fid) return noFolder_();
   var nh = hex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, nm.name, Utilities.Charset.UTF_8)).slice(0, 16);
-  var key = "fput:" + id, cache = CacheService.getScriptCache(), slot = null, rec = null;
+  var key = "fput:" + id, cache = CacheService.getScriptCache(), slot = null, rec = null, st = { made: 0 };
   var g = locked_(function () {
     rec = cache.get(key);
     if (rec && rec.indexOf("busy:") === 0) {
@@ -560,7 +876,7 @@ function filePut_(me, code, d, rest) {
       if (parts[2] !== me.id) return bad_("올리기 번호가 겹칩니다 — 새로 올리세요");
       if (nowMs_() - Number(parts[1]) < HO.SLOT_MS) return busy_("앞선 올리기가 아직 끝나지 않았습니다 — 잠시 뒤 다시 누르세요");
     }
-    var s = takeSlot_(cache, me);
+    var s = takeSlot_(cache, me, size);
     if (!s.ok) return s;
     slot = s.slot;
     if (!rec || rec.indexOf("done:") !== 0) cache.put(key, "busy:" + nowMs_() + ":" + me.id, HO.PUT_TTL);
@@ -569,20 +885,20 @@ function filePut_(me, code, d, rest) {
   if (!g.ok) return g;
   var r = null;
   try {
-    r = putWork_(me, code, fid, id, cat, nm.name, nh, size, sha, rest, rec);
+    r = putWork_(me, code, fid, id, cat, nm.name, nh, size, sha, rest, rec, slot, st);
   } finally {
     var fin = r;
     locked_(function () {
       if (fin && fin.ok) cache.put(key, "done:" + fin.file.id, HO.PUT_TTL);
       else if (!(rec && rec.indexOf("done:") === 0)) cache.remove(key);
-      freeSlot_(cache, me, slot);
+      freeSlot_(cache, me, slot, st.made);
       return { ok: true };
     }, true);
   }
   return r;
 }
 
-function putWork_(me, code, fid, id, cat, name, nh, size, sha, rest, rec) {
+function putWork_(me, code, fid, id, cat, name, nh, size, sha, rest, rec, slot, st) {
   // 내용 먼저 — 재시도도 실제 바이트의 크기·지문이 머리와 같아야 함(머리만 같은 다른 내용을 끝난 올리기로 보지 않음)
   var bytes;
   try { bytes = Utilities.base64Decode(rest); } catch (e) { bytes = null; }
@@ -607,8 +923,9 @@ function putWork_(me, code, fid, id, cat, name, nh, size, sha, rest, rec) {
   }
   // 여기부터 새 시도만 — 분류·공간 검사
   if (cats_().indexOf(cat) < 0) return bad_("없는 분류입니다 — 목록을 새로 받으세요");
-  var sp = space_(size);
+  var sp = space_(size, slot);
   if (!sp.ok) return sp;
+  st.made = size;
   var made = Drive.Files.create({
     name: name, parents: [fid],
     appProperties: { hoId: id, cat: cat, by: me.id, sha: sha, nh: nh, bn: me.name },
@@ -628,52 +945,49 @@ function fileGet_(me, code, d) {
   if (!isObj_(d) || typeof d.id !== "string" || !FID_RE.test(d.id)) return bad_("파일 번호 형식이 맞지 않습니다");
   var fid = folder_();
   if (!fid) return noFolder_();
-  var cache = CacheService.getScriptCache(), slot = null;
+  var cache = CacheService.getScriptCache(), hk = hourKey_(me), slot = null, freed = false;
   var g = locked_(function () {
-    if ((Number(cache.get(hourKey_(me))) || 0) >= HO.HOUR_BYTES) return busy_("한 시간에 받을 수 있는 양(300MB)을 다 썼습니다 — 다음 정시 뒤에 받으세요");
-    var s = takeSlot_(cache, me);
+    if (gotHour_(cache, hk) >= HO.HOUR_BYTES) return busy_("한 시간에 받을 수 있는 양(300MB)을 다 썼습니다 — 다음 정시 뒤에 받으세요");
+    var s = takeSlot_(cache, me, 0);
     if (!s.ok) return s;
     slot = s.slot;
     return { ok: true };
   });
   if (!g.ok) return g;
-  var r = null, freed = false;
+  var r = null;
   try {
-    var w = getWork_(me, fid, d.id, cache);
+    var w = getWork_(me, fid, d.id, cache, hk);
     if (!w.ok) r = w;
     else {
-      var b64 = Utilities.base64Encode(w.bytes), n = w.bytes.length;
-      // 받은 양 기록·자리 풀기 — 기록하지 못하면 내용을 싣지 않음(다시 누를 수 있는 busy)
-      var acc = locked_(function () { freeSlot_(cache, me, slot, n); return { ok: true }; }, true);
-      freed = acc.ok;
-      if (!acc.ok) r = acc;
-      // 응답을 만들기 직전 — 읽기·인코딩·잠금 대기 동안 "중지"됐거나 휴지통에 들어갔으면 싣지 않음
-      else if (!sameStaff_(code, me)) r = { ok: false, error: "auth" };
-      else if (!pubFile_(fid, d.id)) r = bad_("파일이 없습니다 — 목록을 새로 받으세요");
-      else r = { ok: true, name: w.name, size: n, b64: b64 };
+      var n = w.bytes.length;
+      // 마지막 잠금 하나에서(사진 받기와 같음) — 자리 풀기, 읽기 동안 "중지"됐거나 휴지통에 들어갔으면 싣지 않음, 시작할 때 정한 시간 칸에 실제 바이트를 더해
+      // 넘거나 기록하지 못하면 싣지 않음(다시 누를 수 있는 busy — 결정 15), 응답 만들기
+      r = locked_(function () {
+        freeSlot_(cache, me, slot);
+        freed = true;
+        if (!sameStaff_(code, me)) return { ok: false, error: "auth" };
+        if (!pubFile_(fid, d.id)) return bad_("파일이 없습니다 — 목록을 새로 받으세요");
+        if (!billGet_(cache, hk, n)) return busy_("한 시간에 받을 수 있는 양(300MB)을 넘습니다 — 다음 정시 뒤에 받으세요");
+        return { ok: true, name: w.name, size: n, b64: Utilities.base64Encode(w.bytes) };
+      });
     }
   } finally {
-    if (!freed) locked_(function () { freeSlot_(cache, me, slot, 0); return { ok: true }; }, true);
+    if (!freed) locked_(function () { freeSlot_(cache, me, slot); return { ok: true }; }, true);
   }
   return r;
 }
 
 // 받기 작업 — 파일 확인·시간당 양 확인·드라이브 내용 읽기(바이트를 돌려줌 — 재확인·응답은 fileGet_이 마지막에)
-function getWork_(me, fid, id, cache) {
+function getWork_(me, fid, id, cache, hk) {
   var f = pubFile_(fid, id);
   if (!f) return bad_("파일이 없습니다 — 목록을 새로 받으세요");
   var size = Number(f.size);
-  if ((Number(cache.get(hourKey_(me))) || 0) + size > HO.HOUR_BYTES) return busy_("한 시간에 받을 수 있는 양(300MB)을 넘습니다 — 다음 정시 뒤에 받으세요");
+  if (gotHour_(cache, hk) + size > HO.HOUR_BYTES) return busy_("한 시간에 받을 수 있는 양(300MB)을 넘습니다 — 다음 정시 뒤에 받으세요");
   var nm = fileName_(f.name);
   if (!nm.ok) return bad_("받을 수 없는 파일 이름입니다 — 운영자에게 알려 주세요");
-  // 서버가 밖으로 부르는 유일한 주소 — ID는 모양 검사 뒤 한 경로 칸에, 리디렉션은 따라가지 않음
-  var res = UrlFetchApp.fetch("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(id) + "?alt=media", {
-    method: "get", headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() }, followRedirects: false, muteHttpExceptions: true
-  });
-  var rc = res.getResponseCode();
-  if (rc === 404) return bad_("파일이 없습니다 — 목록을 새로 받으세요");
-  if (rc !== 200) throw new Error("드라이브 읽기 응답 " + rc);
-  var bytes = res.getContent();
+  // 드라이브 내용 읽기는 driveMedia_ 하나로(서버가 밖으로 부르는 유일한 주소 — 조치 사진과 같이 씀)
+  var bytes = driveMedia_(id);
+  if (!bytes) return bad_("파일이 없습니다 — 목록을 새로 받으세요");
   if (bytes.length !== size) throw new Error("드라이브 읽기 크기가 다릅니다");
   return { ok: true, name: nm.name, bytes: bytes };
 }
@@ -698,12 +1012,38 @@ function fileItem_(f, byName) {
 }
 
 // 공용 폴더 ID — setupSheets가 이 스크립트 ID와 함께 적은 것만(복사본은 원본 폴더를 쓰지 않음), 휴지통이면 없음
-function folder_() {
-  var p = PropertiesService.getScriptProperties(), id = p.getProperty("fileFolder");
-  if (!id || !FID_RE.test(id) || p.getProperty("fileFolderScript") !== ScriptApp.getScriptId()) return null;
+function folder_() { return folderProp_("fileFolder"); }
+
+// 조치 사진 폴더 — setupSheets가 이 스크립트 ID와 함께 적은 것만, 휴지통이면 없음(공용 폴더와 같은 방식)
+function photoFolder_() { return folderProp_("photoFolder"); }
+
+function folderProp_(key) {
+  var p = PropertiesService.getScriptProperties(), id = p.getProperty(key);
+  if (!id || !FID_RE.test(id) || p.getProperty(key + "Script") !== ScriptApp.getScriptId()) return null;
   var m;
   try { m = Drive.Files.get(id, { fields: "id,mimeType,trashed" }); } catch (e) { if (notFound_(e)) return null; throw e; }
   return m && !m.trashed && m.mimeType === HO.FOLDER_MIME ? id : null;
+}
+
+// 사진 폴더 안 조치 사진 하나 — 폴더 자체·폴더 형식·종류(k=act)가 아님·공용 파일 표시(pub·hoId)·휴지통·크기 밖이면 없음
+function livePhoto_(pf, id) {
+  if (!pf || id === pf || typeof id !== "string" || !FID_RE.test(id)) return null;
+  var f;
+  try { f = Drive.Files.get(id, { fields: "id,size,mimeType,parents,trashed,appProperties" }); } catch (e) { if (notFound_(e)) return null; throw e; }
+  var size = Number(f && f.size), ap = f && f.appProperties;
+  if (!f || f.trashed || f.mimeType === HO.FOLDER_MIME || (f.parents || []).indexOf(pf) < 0 || !ap || ap.k !== "act" || ap.pub || ap.hoId) return null;
+  return size > 0 && size <= HO.PHOTO_MAX ? f : null;
+}
+
+// 드라이브 파일 내용 — 서버가 밖으로 부르는 유일한 주소(ID는 모양 검사 뒤 한 경로 칸에, 리디렉션은 따라가지 않음). 없으면 null
+function driveMedia_(id) {
+  var res = UrlFetchApp.fetch("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(id) + "?alt=media", {
+    method: "get", headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() }, followRedirects: false, muteHttpExceptions: true
+  });
+  var rc = res.getResponseCode();
+  if (rc === 404) return null;
+  if (rc !== 200) throw new Error("드라이브 읽기 응답 " + rc);
+  return res.getContent();
 }
 
 function noFolder_() { return bad_("공용 파일 폴더가 준비되지 않았습니다 — 운영자에게 알려 주세요"); }
@@ -732,7 +1072,9 @@ function findPut_(fid, id) {
 }
 
 // 2GB(이 앱이 만든 파일 크기 합 — 휴지통·옛 공용 폴더 것까지) + 계정 남은 공간 1GB
-function space_(size) {
+function space_(size, slot) {
+  // 예약·방금 만든 바이트를 드라이브 목록보다 먼저 읽음 — 다른 올리기가 그 사이 만들고 자리를 풀어도 목록이나 최근 기록 어느 한쪽에는 들어감(결정 17, 감사 지적)
+  var cache = CacheService.getScriptCache(), more = size + reserved_(cache, slot) + recent_(cache);
   var total = 0, tok = "", pages = 0;
   do {
     var opt = { q: appQ_(), pageSize: 1000, fields: "nextPageToken,files(size)" };
@@ -741,11 +1083,23 @@ function space_(size) {
     (res.files || []).forEach(function (f) { total += Number(f.size) || 0; });
     tok = res.nextPageToken || "";
   } while (tok && ++pages < 50);
+  // 진행 중인 다른 올리기의 예약(파일 작업 자리에 적은 새 바이트)을 더함 — 공용 파일·조치 사진이 동시에 들어와도 한도를 넘지 않게(결정 15)
   var full = bad_("공간이 찼습니다 — 운영자에게 알려 주세요");
-  if (tok || total + size > HO.TOTAL_MAX) return full;
+  if (tok || total + more > HO.TOTAL_MAX) return full;
   var q = (Drive.About.get({ fields: "storageQuota" }) || {}).storageQuota || {};
-  if (q.limit !== undefined && q.limit !== null && !(Number(q.limit) - Number(q.usage) - size >= HO.FREE_MIN)) return full;
+  if (q.limit !== undefined && q.limit !== null && !(Number(q.limit) - Number(q.usage) - more >= HO.FREE_MIN)) return full;
   return { ok: true };
+}
+
+// 살아 있는 다른 자리의 예약 바이트 합(내 자리는 뺌)
+function reserved_(cache, slot) {
+  var sum = 0, now = nowMs_();
+  for (var i = 0; i < HO.SLOTS; i++) {
+    if (slot && slot.i === i) continue;
+    var v = cache.get("fslot:" + i);
+    if (slotUntil_(v) > now) sum += Number(String(v).split(":")[2]) || 0;
+  }
+  return sum;
 }
 
 // 옛 분류 — HO.OLD_CATS개까지, 더 있거나 끝까지 못 읽었으면 more(앱이 "전체에서 찾으세요"를 보임)
@@ -790,12 +1144,12 @@ function staffNames_() {
 // 풀 때는 표식이 내 것일 때만 — 6분이 지나 다른 작업이 잡은 자리를 늦게 끝난 작업이 풀지 않게
 function slotUntil_(v) { return Number(String(v || "").split(":")[0]) || 0; }
 
-function takeSlot_(cache, me) {
+function takeSlot_(cache, me, bytes) {
   var now = nowMs_();
   if (slotUntil_(cache.get("fsid:" + me.id)) > now) return busy_("다른 파일을 올리거나 받는 중입니다 — 끝난 뒤 다시 누르세요");
   for (var i = 0; i < HO.SLOTS; i++) {
     if (slotUntil_(cache.get("fslot:" + i)) > now) continue;
-    var v = String(now + HO.SLOT_MS) + ":" + Utilities.getUuid();
+    var v = String(now + HO.SLOT_MS) + ":" + Utilities.getUuid() + ":" + (Number(bytes) || 0);
     cache.put("fslot:" + i, v, HO.SLOT_MS / 1000);
     cache.put("fsid:" + me.id, v, HO.SLOT_MS / 1000);
     return { ok: true, slot: { i: i, v: v } };
@@ -803,16 +1157,38 @@ function takeSlot_(cache, me) {
   return busy_("지금 파일을 주고받는 사람이 많습니다 — 잠시 뒤 다시 누르세요");
 }
 
-function freeSlot_(cache, me, slot, bytes) {
-  if (slot) {
-    if (cache.get("fslot:" + slot.i) === slot.v) cache.remove("fslot:" + slot.i);
-    if (cache.get("fsid:" + me.id) === slot.v) cache.remove("fsid:" + me.id);
-  }
-  if (bytes > 0) {
-    var k = hourKey_(me);
-    cache.put(k, String((Number(cache.get(k)) || 0) + bytes), 7200);
+// made — 이 작업이 드라이브에 만들기를 시도한 바이트. 10분 더 셈(드라이브 목록이 새 파일을 늦게 보여 주는 동안 두 합계에서 빠지지 않게 — 결정 17)
+function freeSlot_(cache, me, slot, made) {
+  if (!slot) return;
+  if (cache.get("fslot:" + slot.i) === slot.v) cache.remove("fslot:" + slot.i);
+  if (cache.get("fsid:" + me.id) === slot.v) cache.remove("fsid:" + me.id);
+  var b = Number(made) || 0;
+  if (b > 0) {
+    var now = nowMs_(), list = recentList_(cache, now);
+    list.push([now + HO.RECENT_MS, b]);
+    cache.put("frecent", JSON.stringify(list.slice(-HO.RECENT_MAX)), HO.RECENT_MS / 1000 + 60);
   }
 }
+
+// 최근에 끝난 올리기의 바이트(만료 전 것만)
+function recentList_(cache, now) {
+  var v = cache.get("frecent"), a;
+  try { a = v ? JSON.parse(v) : []; } catch (e) { a = []; }
+  return Array.isArray(a) ? a.filter(function (e) { return Array.isArray(e) && Number(e[0]) > now && Number(e[1]) > 0; }) : [];
+}
+function recent_(cache) { return recentList_(cache, nowMs_()).reduce(function (t, e) { return t + Number(e[1]); }, 0); }
+
+// 받은 양 기록(잠금 안) — 시작할 때 정한 시간 칸에 실제 바이트를 더함, 넘으면 기록하지 않고 false(응답에 싣지 않음 — 결정 15)
+function billGet_(cache, hk, n) {
+  var cur = gotHour_(cache, hk);
+  if (cur + n > HO.HOUR_BYTES) return false;
+  cache.put(hk, String(cur + n), 7200);
+  cache.put(hk + ":m", String(cur + n), 7200);
+  return true;
+}
+
+// 이 시간 칸에 받은 양 — 본 키와 거울 키 중 큰 값(캐시가 키 하나를 일찍 비워도 0으로 돌아가지 않게 — 둘 다 비면 남는 한계, 결정 17)
+function gotHour_(cache, hk) { return Math.max(Number(cache.get(hk)) || 0, Number(cache.get(hk + ":m")) || 0); }
 
 // 받은 양은 정시 기준 한 시간 단위
 function hourKey_(me) { return "fbytes:" + me.id + ":" + Math.floor(nowMs_() / 3600000); }
@@ -877,9 +1253,22 @@ function setup_() {
   statusRule_(ss);
   // 공용 폴더 — 이 스크립트가 만든 폴더가 살아 있으면 그대로, 아니면(처음·복사본·휴지통) 새로
   var fid = folder_() || String(Drive.Files.create({ name: HO.FOLDER_NAME, mimeType: HO.FOLDER_MIME }).id);
+  // 조치 사진 폴더(판 4) — 공용 폴더와 따로, 같은 방식(이 스크립트가 만든 폴더가 살아 있으면 그대로). 드라이브 공유는 운영자만
+  var pid = photoFolder_() || String(Drive.Files.create({ name: HO.PHOTO_FOLDER_NAME, mimeType: HO.FOLDER_MIME }).id);
+  // 쓴 것을 시트에 반영한 뒤 다시 읽어 확인 — 모든 탭 머리줄이 정한 값이고 두 폴더가 살아 있는 폴더일 때만 준비 표시(감사 지적)
+  SpreadsheetApp.flush();
+  Object.keys(HO.SHEETS).forEach(function (name) {
+    var head = HO.SHEETS[name], sh = ss.getSheetByName(name);
+    var got = sh ? sh.getRange(1, 1, 1, head.length).getDisplayValues()[0] : [];
+    if (got.join("\u001f") !== head.join("\u001f")) throw new Error("'" + name + "' 시트 머리줄을 확인하지 못했습니다 — 다시 실행하세요");
+  });
+  [fid, pid].forEach(function (id) {
+    var m = Drive.Files.get(id, { fields: "id,mimeType,trashed" });
+    if (!m || m.trashed || m.mimeType !== HO.FOLDER_MIME) throw new Error("폴더를 확인하지 못했습니다 — 다시 실행하세요");
+  });
   // 웹 앱·트리거가 열 시트·폴더는 모든 준비가 끝난 뒤에만 적는다(중간에 멈추면 기존 연결 그대로, 다른 속성은 지우지 않음)
-  // board "3" — 판 3 시트 준비를 마쳤다는 표시. 이것이 없으면 웹 앱은 모든 요청을 점검 중으로 멈춤(새 코드를 배포한 뒤 이 함수 전까지)
-  PropertiesService.getScriptProperties().setProperties({ sheetId: ss.getId(), sheetScript: ScriptApp.getScriptId(), fileFolder: fid, fileFolderScript: ScriptApp.getScriptId(), board: "3" });
+  // board "4" — 판 4 시트(확인 탭 8칸)·사진 폴더 준비를 마쳤다는 표시. 이것이 없으면 웹 앱은 모든 요청을 점검 중으로 멈춤(새 코드를 배포한 뒤 이 함수 전까지)
+  PropertiesService.getScriptProperties().setProperties({ sheetId: ss.getId(), sheetScript: ScriptApp.getScriptId(), fileFolder: fid, fileFolderScript: ScriptApp.getScriptId(), photoFolder: pid, photoFolderScript: ScriptApp.getScriptId(), board: HO.BOARD });
   Logger.log("시트·공용 파일 폴더 준비를 마쳤습니다");
 }
 
@@ -991,7 +1380,7 @@ function installCleanupTrigger() {
 // setupSheets가 옛 글을 표시함(옛 글 표시 뒤에 옛 판 글이 들어오지 않게 — 감사 지적, README 전환 순서)
 function maintOn_() {
   var p = PropertiesService.getScriptProperties();
-  return p.getProperty("maintenance") === "1" || p.getProperty("board") !== "3";
+  return p.getProperty("maintenance") === "1" || p.getProperty("board") !== HO.BOARD;
 }
 
 function maint_() { return { ok: false, error: "maint", message: "점검 중입니다 — 잠시 뒤 다시 됩니다" }; }
@@ -1013,17 +1402,24 @@ function cleanup_(force) {
   if (!lock.tryLock(30000)) throw new Error("다른 작업 중입니다 — 다음 정리 때 다시 합니다");
   try {
     sheetId_();
-    if (PropertiesService.getScriptProperties().getProperty("board") !== "3") throw new Error("판 3 시트 준비 전입니다 — 편집기에서 setupSheets를 실행하세요");
+    var props = PropertiesService.getScriptProperties();
+    if (props.getProperty("board") !== HO.BOARD) throw new Error("판 4 시트 준비 전입니다 — 편집기에서 setupSheets를 실행하세요");
+    // 점검 중에는 시트·사진을 지우지 않음(끝남 오판을 고치는 동안 지우지 않게 — 감사 지적)
+    if (props.getProperty("maintenance") === "1") { Logger.log("점검 모드라 정리를 건너뜁니다 — maintenanceOff 뒤 다음 정리 때 합니다"); return; }
+    // 지난 정리가 인계 줄을 지운 뒤 확인 줄을 다 못 지웠으면 이어서 — 인계 탭에 없는 그 글들의 확인 줄만(감사 지적)
+    resumeClean_(props);
     var cut = nowMs_() - HO.KEEP_DAYS * DAY_MS;
-    var hs = sheet_("인계"), hr = rows_(hs, 16), as = sheet_("확인"), ar = rows_(as, 6);
+    var hs = sheet_("인계"), hr = rows_(hs, 16), as = sheet_("확인"), ar = rows_(as, 8);
     var ix = index_(ar), dup = dupIds_(hr), gone = Object.create(null), keep = Object.create(null), delH = [], delA = [];
     for (var i = 0; i < hr.length; i++) {
       var h = hoOf_(hr[i]), at = stampMs_(h.at);
-      // 판 3의 정상 미조치 글은 1년이 지나도 지우지 않음(설계 표 17) — 완료는 목록과 같은 검증(recs_)으로 확인된 것만, 확인할 수 없으면
-      // (깨진 글·같은 번호 여러 줄) 미조치로 보고 남김(감사 지적)
-      var s = dup[h.id] ? null : shape_(h, ix[h.id] || empty_());
-      var open = h.ver === "3" && h.st === "정상" && h.need === "예" && !(s && recs_(h, s, ix[h.id] || empty_()).done);
-      if (!isNaN(at) && at < cut && !open) { delH.push(i + 2); gone[h.id] = true; } else keep[h.id] = true;
+      // 1년 지나 지우는 것은 검증된 글만 — 판 2 옛 글, 또는 판 3 검증 글 중 취소·조치 필요 아님·끝남(목록과 같은 recs_). 판정할 수 없는 글
+      // (같은 번호 여러 줄·깨진 글(판 칸이 바뀌었거나 칸이 손상돼 검증이 깨짐 — shape_의 bad)·상태 칸이 정상/취소가 아님)은 미조치로 보고 남김(설계 표 17, 감사·제미나이 지적)
+      var s = dup[h.id] || !hoValid_(h) ? null : shape_(h, ix[h.id] || empty_());
+      var done = !!s && (h.st === "정상" || h.st === "취소") &&
+        (s.v === 2 || (!s.bad && (h.st === "취소" || h.need !== "예" || recs_(h, s, ix[h.id] || empty_()).closed)));
+      // 한 번에 HO.CLEAN_MAX개 글까지(나머지는 다음 밤 — 이어 지울 목록이 속성 한 칸에 들어가게)
+      if (!isNaN(at) && at < cut && done && delH.length < HO.CLEAN_MAX) { delH.push(i + 2); gone[h.id] = true; } else keep[h.id] = true;
     }
     // 확인·더함 기록은 지우기로 정한 인계의 것만(부모가 남거나 없는 기록은 둠)
     for (var j = 0; j < ar.length; j++) {
@@ -1032,19 +1428,81 @@ function cleanup_(force) {
     }
     capCheck_("인계", delH.length, hr.length, force);
     capCheck_("확인", delA.length, ar.length, force);
+    // 지울 글 번호를 먼저 적어 두고 인계 → 확인 순서로 — 중간에 멈추면 다음 정리가 확인 줄을 이어 지움(인계 줄이 남은 글은 다시 판정)
+    var ids = Object.keys(gone).filter(function (k) { return !keep[k]; });
+    if (ids.length) props.setProperty("cleanPend", JSON.stringify(ids));
     deleteRuns_(hs, delH);
     deleteRuns_(as, delA);
     SpreadsheetApp.flush();
+    props.deleteProperty("cleanPend");
     Logger.log("정리: 인계 " + delH.length + "줄, 확인 " + delA.length + "줄을 지웠습니다");
+    photoSweep_(force);
   } finally {
     lock.releaseLock();
   }
+}
+
+// 이어 지우기 — 적어 둔 글 번호 중 인계 탭에 없는 글의 확인 줄만 지우고 목록을 비움
+function resumeClean_(props) {
+  var v = props.getProperty("cleanPend");
+  if (!v) return;
+  var ids;
+  try { ids = JSON.parse(v); } catch (e) { ids = null; }
+  if (!Array.isArray(ids)) { props.deleteProperty("cleanPend"); return; }
+  var have = Object.create(null), want = Object.create(null), del = [];
+  rows_(sheet_("인계"), 1).forEach(function (r) { var id = String(r[0]).trim(); if (id) have[id] = true; });
+  ids.forEach(function (id) { if (typeof id === "string" && HID_RE.test(id) && !have[id]) want[id] = true; });
+  var as = sheet_("확인");
+  rows_(as, 1).forEach(function (r, j) { if (want[String(r[0]).trim()]) del.push(j + 2); });
+  deleteRuns_(as, del);
+  SpreadsheetApp.flush();
+  props.deleteProperty("cleanPend");
+  if (del.length) Logger.log("정리 이어 하기: 확인 " + del.length + "줄을 지웠습니다");
+}
+
+// 글 줄의 필수 칸이 앱이 받는 모양인지(앱 cleanItem과 같은 기준) — 아니면 정리가 판정하지 않고 남김(규칙 x, 감사 지적)
+function hoValid_(h) {
+  return HID_RE.test(h.id) && !isNaN(stampMs_(h.at)) && realDate_(h.date) && TIME_RE.test(h.time) && SID_RE.test(h.sid) &&
+    h.place.length <= HO.PLACE_MAX && h.name.length <= HO.NAME_MAX && h.body.length <= HO.BODY_MAX;
 }
 
 function capCheck_(name, del, total, force) {
   if (!force && del > total * 0.1) {
     throw new Error("'" + name + "' 시트에서 지울 줄이 너무 많습니다(" + del + "/" + total + "줄) — 시트를 확인한 뒤 cleanupOldConfirm을 실행하세요");
   }
+}
+
+// 사진 정리 — 시트를 지운 뒤, 사진 폴더(종류 act)를 끝까지 읽고 인계 탭을 다시 읽어 어느 줄에도 글 번호가 없는 사진만 휴지통으로(결정 14, 규칙 aa).
+// 끝까지 못 읽으면 다음 밤으로(기록 없이 다시 시작). 휴지통으로 옮기기 직전에 폴더·종류를 다시 확인. 사진도 따로 10%까지(넘으면 멈춤 — 강제 실행은 그대로)
+function photoSweep_(force) {
+  var pf = photoFolder_();
+  if (!pf) return;
+  var files = [], tok = "", pages = 0;
+  do {
+    var opt = { q: fileQ_(pf, true) + " and " + propQ_("k", "act"), pageSize: 1000, fields: "nextPageToken,files(id,appProperties)" };
+    if (tok) opt.pageToken = tok;
+    var res = Drive.Files.list(opt);
+    files = files.concat(res.files || []);
+    tok = res.nextPageToken || "";
+  } while (tok && ++pages < 50);
+  if (tok) { Logger.log("사진 목록을 끝까지 읽지 못해 사진 정리를 다음으로 미룹니다"); return; }
+  var have = Object.create(null);
+  rows_(sheet_("인계"), 1).forEach(function (r) { var id = String(r[0]).trim(); if (id) have[id] = true; });
+  var del = files.filter(function (f) { var ap = f.appProperties || {}; return ap.k === "act" && HID_RE.test(String(ap.hid || "")) && !have[ap.hid]; });
+  if (!force && del.length > files.length * 0.1) {
+    throw new Error("사진 폴더에서 지울 사진이 너무 많습니다(" + del.length + "/" + files.length + "장) — 드라이브를 확인한 뒤 cleanupOldConfirm을 실행하세요");
+  }
+  var n = 0, hs = sheet_("인계");
+  del.forEach(function (f) {
+    var live = livePhoto_(pf, f.id);
+    if (!live || have[live.appProperties.hid]) return;
+    // 옮기기 직전 인계 탭을 다시 읽음 — 그사이 운영자가 되살린 줄의 사진은 두고(편집기 되살리기는 잠금 밖이라 아주 짧은 틈은 남음 — 결정 17 한계)
+    var hid = live.appProperties.hid;
+    if (rows_(hs, 1).some(function (r) { return String(r[0]).trim() === hid; })) return;
+    Drive.Files.update({ trashed: true }, f.id);
+    n++;
+  });
+  if (n) Logger.log("사진 정리: " + n + "장을 휴지통으로 옮겼습니다");
 }
 
 function deleteRuns_(sh, rows) {
@@ -1102,9 +1560,9 @@ function dateOk_(s) {
   return diff >= -14 && diff <= 1;
 }
 
-function kindOf_(label) { return label === "확인" ? "ack" : label === "조치 완료" ? "done" : ""; }
+function kindOf_(label) { return label === "확인" ? "ack" : label === "조치 완료" ? "done" : label === "끝냄" ? "close" : ""; }
 
-function labelOf_(kind) { return kind === "ack" ? "확인" : kind === "done" ? "조치 완료" : ""; }
+function labelOf_(kind) { return kind === "ack" ? "확인" : kind === "done" ? "조치 완료" : kind === "close" ? "끝냄" : ""; }
 
 // 머리(첫 줄)만 파싱 — 머리는 2만 자까지, 줄바꿈 뒤(file_put 내용)는 인증 뒤에만 다룸
 function parseReq_(raw) {
@@ -1119,7 +1577,7 @@ function parseReq_(raw) {
   }
 }
 
-// 모든 응답에 판 번호 — 앱은 proto 3이 없는 응답(옛 서버)으로는 캐시·보낼 목록을 바꾸지 않음(설계 표 36)
+// 모든 응답에 판 번호 — 앱은 proto 4가 없는 응답(옛 서버)으로는 캐시·보낼 목록을 바꾸지 않음(설계 표 36)
 function out_(o) { o.proto = HO.PROTO; return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
 
 function bad_(msg) { return { ok: false, error: "bad", message: msg }; }

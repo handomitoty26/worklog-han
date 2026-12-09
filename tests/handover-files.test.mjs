@@ -26,10 +26,10 @@ const stop = (s, who) => { const x = s.staff[who]; s.sheet("사감").put(who + 2
 
 // ── 요청 형식·옛 판 ─────────────────────────────────────────
 
-test("proto: 옛 판(proto 없음·1·2) 요청은 인증 전에 '새로 고쳐' bad, me 없음", () => {
+test("proto: 옛 판(proto 없음·1·2·3) 요청은 인증 전에 '새로 고쳐' bad, me 없음", () => {
   const s = boot();
   const code = s.staff[0].code;
-  for (const raw of [JSON.stringify({ op: "list", code }), JSON.stringify({ proto: 1, op: "list", code }), JSON.stringify({ proto: "3", op: "post", code, data: {} }), JSON.stringify({ proto: 2, op: "list", code })]) {
+  for (const raw of [JSON.stringify({ op: "list", code }), JSON.stringify({ proto: 1, op: "list", code }), JSON.stringify({ proto: "3", op: "post", code, data: {} }), JSON.stringify({ proto: 2, op: "list", code }), JSON.stringify({ proto: 3, op: "ack", code, data: {} })]) {
     const r = s.call(raw);
     assert.equal(r.error, "bad", raw);
     assert.match(r.message, /새로 고쳐/);
@@ -81,7 +81,8 @@ test("setupSheets: 분류 탭과 처음 분류 다섯, 공용 폴더 하나 — 
   s.ctx.setupSheets();
   assert.equal(FOLDER(s), fid);
   assert.deepEqual(s.sheet("분류").rowsOf(1).map(r => r[0]), ["", "학생 명단", "규정", "공문", "기타"]);
-  assert.equal([...s.drive.files.values()].filter(x => x.mimeType === "application/vnd.google-apps.folder").length, 1);
+  // 공용 폴더 + 조치 사진 폴더(판 4) — 다시 해도 둘
+  assert.equal([...s.drive.files.values()].filter(x => x.mimeType === "application/vnd.google-apps.folder").length, 2);
 });
 
 test("setupSheets: 복사본(스크립트 ID 다름)·휴지통에 든 폴더면 새 폴더, 그 전까지 파일 요청은 bad", () => {
@@ -518,7 +519,7 @@ test("file_put 재시도: 머리(크기·지문)는 같고 본문만 다르면 �
   const r = put(s, 0, { id: a.req.id, bytes, rest: other.toString("base64") });
   assert.equal(r.error, "bad");
   assert.match(r.message, /파일 내용이 맞지 않습니다/);
-  assert.equal(s.drive.files.size, 2); // 폴더 + 처음 파일 하나
+  assert.equal(s.drive.files.size, 3); // 공용·사진 폴더 + 처음 파일 하나
 });
 
 test("file_put 재시도: 끝난 올리기를 운영자가 휴지통·폴더 밖으로 옮긴 뒤 같은 번호로 다시 보내도 새로 만들지 않음", () => {

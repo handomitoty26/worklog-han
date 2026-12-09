@@ -47,6 +47,9 @@ function setStaff(s, i, o) {
 }
 // 여섯 팀원 — 사감 셋(S01~S03), 교사 둘(S04·S05), 소속 없음 하나(S06)
 const SIX = ["김사감", "이사감", "박사감", ["최교사", "교사"], ["정교사", "교사"], ["한팀원", ""]];
+// 조치·끝내기 요청 번호(영숫자 20자)
+const RQ = x => ("R" + x).replace(/[^A-Za-z0-9]/g, "").padEnd(20, "0").slice(0, 20);
+const act = (s, who, id, memo, rq) => req(s, who, "act", { id, req: rq ?? RQ(who + id), memo });
 
 // ── 시트 준비 ───────────────────────────────────────────────
 
@@ -267,12 +270,12 @@ test("전환: 판 3 준비 표시 전에는 옛 시트가 연결돼 있어도 �
   for (const r of [s.call({ op: "list", code: "AAAA-AAAA-AAAA" }), s.call({ op: "post", code: "AAAA-AAAA-AAAA", who: "S01", data: P() })]) {
     assert.deepEqual(r, { ok: false, error: "maint", message: "점검 중입니다 — 잠시 뒤 다시 됩니다" });
   }
-  assert.match(thrownMessage(() => s.trigger("cleanupOld")), /판 3 시트 준비 전/);
+  assert.match(thrownMessage(() => s.trigger("cleanupOld")), /판 4 시트 준비 전/);
   assert.equal(s.sheet("인계").writes, writes);
   // 옛 판이 처리 중이던 글(배포 뒤 setupSheets 전에 끝남)도 표시됨
   s.sheet("인계").put(3, HO({ id: "oldpost2" }).slice(0, 10));
   s.ctx.setupSheets();
-  assert.equal(s.props.get("board"), "3");
+  assert.equal(s.props.get("board"), "4");
   assert.deepEqual(s.sheet("인계").rowsOf(16).map(r => [r[10], r[15]]), [["2", OWN("oldpost1", "S01")], ["2", OWN("oldpost2", "S01")]]);
   s.sheet("사감").put(2, ["S01", "김사감", "", "", "", "사감"]);
   s.sheet("사감").put(3, ["S02", "이사감", "", "", "", "사감"]);
@@ -459,14 +462,14 @@ test("인증: 모양이 틀린 코드 줄은 건너뜀(그 줄 코드로는 못 
 test("요청 모양: JSON 아님·배열·너무 큼·비어 있음·모르는 요청은 bad, me 없음", () => {
   const s = boot();
   const code = s.staff[0].code;
-  for (const raw of ["{", "[]", "null", "\"x\"", JSON.stringify({ proto: 3, op: "list", code, pad: "x".repeat(20001) })]) {
+  for (const raw of ["{", "[]", "null", "\"x\"", JSON.stringify({ proto: 4, op: "list", code, pad: "x".repeat(20001) })]) {
     const r = s.call(raw);
     assert.equal(r.error, "bad", raw.slice(0, 20));
     assert.equal(r.me, undefined);
   }
   const noPost = JSON.parse(s.web(() => s.ctx.doPost({})).getContent());
   assert.equal(noPost.error, "bad");
-  assert.equal(noPost.proto, 3);
+  assert.equal(noPost.proto, 4);
   for (const op of [undefined, "delete", "LIST", "constructor", "addTo"]) {
     const r = s.call({ op, code });
     assert.equal(r.error, "bad", String(op));
@@ -502,7 +505,7 @@ test("post: 작성자는 서버가 정함, 처음 값이 시트에, 응답에 �
   const want = {
     id: "abc123def", at: stamp(NOW), date: "2026-11-25", time: "09:30", place: "태하관", sid: "S01", name: "김사감", body: "인계 내용",
     v: 3, bad: false, scope: "사감", urgent: true, need: true,
-    to: [{ id: "S02", name: "이사감", on: true }, { id: "S03", name: "박사감", on: true }], adds: [], acks: [], done: null
+    to: [{ id: "S02", name: "이사감", on: true }, { id: "S03", name: "박사감", on: true }], adds: [], acks: [], dones: [], close: null, rev: 0
   };
   assert.deepEqual(r.item, want);
   assert.deepEqual(list(s, 1).items, [want]);
@@ -619,14 +622,14 @@ for (const quotePrefix of [false, true]) {
     const s = boot(["=김사감", "이사감"], { quotePrefix });
     const texts = ["=1+1", "+1", "-1", "@a", "\tx", "\rx", "'x", "보통 글"];
     texts.forEach((t, i) => assert.equal(post(s, 0, { id: "guard" + i, body: t, place: t.slice(0, 2), need: true }).ok, true, JSON.stringify(t)));
-    assert.equal(req(s, 1, "ack", { id: "guard0", kind: "done", memo: "=HYPERLINK(1)" }).ok, true);
+    assert.equal(act(s, 1, "guard0", "=HYPERLINK(1)").ok, true);
     const l = list(s, 1);
     const byId = Object.fromEntries(l.items.map(x => [x.id, x]));
     texts.forEach((t, i) => {
       assert.equal(byId["guard" + i].body, quotePrefix && t === "'x" ? "x" : t, JSON.stringify(t));
       assert.equal(byId["guard" + i].name, "=김사감");
     });
-    assert.equal(byId.guard0.done.memo, "=HYPERLINK(1)");
+    assert.equal(byId.guard0.dones[0].memo, "=HYPERLINK(1)");
     assert.deepEqual(list(s, 0).me, { id: "S01", name: "=김사감", team: "사감" });
   });
 }
@@ -677,7 +680,7 @@ test("볼 수 있는 글: 숨은 글은 응답 어디에도 한 글자도 없음
   fourPosts(s);
   post(s, 0, { id: "pNeed001", body: "조치 비밀", scope: "직접", to: ["S02"], need: true });
   req(s, 3, "ack", { id: "pDir0001", kind: "ack" });
-  req(s, 1, "ack", { id: "pNeed001", kind: "done", memo: "처리 비밀" });
+  assert.equal(act(s, 1, "pNeed001", "처리 비밀").ok, true);
   req(s, 0, "addto", { id: "pDir0001", req: "addreq0001", ids: ["S05"] });
   const l = list(s, 5);
   const raw = JSON.stringify(l);
@@ -735,12 +738,13 @@ test("볼 수 있는 글: 판 3 칸이 깨지거나 시트에서 손대면 작�
       } else assert.deepEqual(ids(l), [], label + " — " + s.staff[who].name);
     }
     if (seeing >= 0) continue;
-    // 아무도 작성자가 아님 — 원래 작성자·F열의 사람 모두 삭제·더하기·조치 완료가 "없는 글", 시트는 그대로
+    // 아무도 작성자가 아님 — 원래 작성자·F열의 사람 모두 삭제·더하기·조치·끝내기가 "없는 글", 시트는 그대로
     const writes = sh.writes + s.sheet("확인").writes;
     for (const who of [0, 5]) {
       assert.equal(req(s, who, "withdraw", { id: "pSgm0001" }).message, "없는 글입니다", label);
       assert.equal(req(s, who, "addto", { id: "pSgm0001", req: "addreq0001", ids: ["S04"] }).message, "없는 글입니다", label);
-      assert.equal(req(s, who, "ack", { id: "pSgm0001", kind: "done", memo: "" }).message, "없는 글입니다", label);
+      assert.equal(act(s, who, "pSgm0001", "끝").message, "없는 글입니다", label);
+      assert.equal(req(s, who, "close", { id: "pSgm0001", req: RQ("c"), memo: "끝" }).message, "없는 글입니다", label);
     }
     assert.equal(sh.writes + s.sheet("확인").writes, writes, label);
   }
@@ -749,13 +753,13 @@ test("볼 수 있는 글: 판 3 칸이 깨지거나 시트에서 손대면 작�
   t.sheet("인계").put(2, HO({ id: "oldpost1" }));
   for (let who = 0; who < 6; who++) assert.deepEqual(ids(list(t, who)), who === 0 ? ["oldpost1"] : []);
   assert.deepEqual(J(list(t, 0).items[0]), { id: "oldpost1", at: stamp(NOW), date: "2026-11-25", time: "09:00", place: "", sid: "S01", name: "김사감", body: "내용",
-    v: 2, bad: false, scope: "", urgent: false, need: false, to: [], adds: [], acks: [], done: null });
+    v: 2, bad: false, scope: "", urgent: false, need: false, to: [], adds: [], acks: [], dones: [], close: null, rev: 0 });
   // 옛 글의 F열을 바꾸면 아무도 못 봄
   t.sheet("인계").put(2, HO({ id: "oldpost1", sid: "S02", name: "이사감", check: OWN("oldpost1", "S01") }));
   for (let who = 0; who < 6; who++) assert.deepEqual(ids(list(t, who)), [], "옛 글 F열 바꿈 — " + who);
 });
 
-// ── 확인·조치 완료 ──────────────────────────────────────────
+// ── 확인(조치·끝내기는 handover-done.test.mjs) ──────────────────────────────────────────
 
 test("ack 확인: 판 3은 받는 사람만, 작성자 안 됨, 숨은 글은 '없는 글'(없는 번호와 같은 답), 두 번은 한 줄", () => {
   const s = boot(SIX);
@@ -774,7 +778,7 @@ test("ack 확인: 판 3은 받는 사람만, 작성자 안 됨, 숨은 글은 '�
   assert.deepEqual(s.call({ op: "ack", code: nu[2], data: { id: "pAll0001", kind: "ack" } }), { ok: false, error: "bad", message: "받는 사람만 확인합니다" });
   const it = list(s, 0).items.find(x => x.id === "pSgm0001");
   assert.deepEqual(it.acks, [{ sid: "S02", name: "이사감", at: stamp(NOW) }]);
-  assert.equal(it.done, null);
+  assert.deepEqual([it.dones, it.close], [[], null]);
 });
 
 test("ack: 입력 검사·취소된 글(볼 수 있는지 먼저)", () => {
@@ -790,78 +794,24 @@ test("ack: 입력 검사·취소된 글(볼 수 있는지 먼저)", () => {
   assert.equal(s.sheet("확인").rowsOf(6).length, 0, "취소된 글에는 쓰지 않음");
 });
 
-test("ack 옛 글: 작성자만 보므로 확인할 사람이 없음(다른 팀원은 '없는 글'), 조치 완료는 받지 않음, 옛 기록은 붙이지 않음(결정 13)", () => {
+test("ack 옛 글: 작성자만 보므로 확인할 사람이 없음(다른 팀원은 '없는 글'), 조치·끝내기는 받지 않음, 옛 기록은 붙이지 않음(결정 13)", () => {
   const s = boot(SIX);
   s.sheet("인계").put(2, HO({ id: "oldpost1" }));
   const writes = s.sheet("확인").writes;
   assert.equal(req(s, 5, "ack", { id: "oldpost1", kind: "ack" }).message, "없는 글입니다");
   assert.equal(req(s, 0, "ack", { id: "oldpost1", kind: "ack" }).message, "내 글은 확인하지 않습니다");
-  assert.deepEqual(req(s, 0, "ack", { id: "oldpost1", kind: "done", memo: "" }), { ok: false, error: "bad", message: "이 글에는 조치 완료를 적지 않습니다" });
-  assert.equal(req(s, 1, "ack", { id: "oldpost1", kind: "done", memo: "" }).message, "없는 글입니다");
+  assert.deepEqual(req(s, 0, "close", { id: "oldpost1", req: RQ("c"), memo: "끝" }), { ok: false, error: "bad", message: "이 글은 끝낼 수 없습니다" });
+  assert.equal(act(s, 1, "oldpost1", "끝").message, "없는 글입니다");
+  assert.equal(req(s, 0, "ack", { id: "oldpost1", kind: "done", memo: "" }).message, "조치는 [조치했어요]로 보냅니다 — 앱을 새로 고쳐 주세요");
   assert.equal(s.sheet("확인").writes, writes);
   // 옛 판의 확인·조치 기록은 작성자 화면에도 붙이지 않음(누가 확인했는지도 받는 사람 정보)
   s.sheet("확인").put(3, ["oldpost1", "S03", "박사감", "조치 완료", stamp(NOW - 2000), "먼저"]);
   s.sheet("확인").put(4, ["oldpost1", "S02", "이사감", "확인", stamp(NOW - 1000), ""]);
   const it = list(s, 0).items[0];
-  assert.deepEqual([it.id, it.acks, it.done], ["oldpost1", [], null]);
+  assert.deepEqual([it.id, it.acks, it.dones, it.close], ["oldpost1", [], [], null]);
 });
 
-test("ack 조치 완료: 조치 필요 글에서 작성자·받는 사람만, 글마다 한 건(다시 누르면 먼저 것), 확인과 따로", () => {
-  const s = boot(SIX);
-  post(s, 0, { id: "need0001", scope: "사감", need: true });
-  post(s, 0, { id: "plain001", scope: "사감" });
-  assert.equal(req(s, 1, "ack", { id: "plain001", kind: "done" }).message, "조치 필요 글이 아닙니다");
-  assert.equal(req(s, 3, "ack", { id: "need0001", kind: "done" }).message, "없는 글입니다");
-  const first = req(s, 2, "ack", { id: "need0001", kind: "done", memo: "  처리함  " });
-  assert.deepEqual(first.done, { sid: "S03", name: "박사감", at: stamp(NOW), memo: "처리함" });
-  s.clock.now += 60000;
-  const second = req(s, 0, "ack", { id: "need0001", kind: "done", memo: "또" });
-  assert.equal(second.ok, true);
-  assert.deepEqual(second.done, first.done, "먼저 한 건을 돌려줌");
-  assert.equal(s.sheet("확인").rowsOf(6).length, 1);
-  const it = list(s, 1).items.find(x => x.id === "need0001");
-  assert.deepEqual(it.done, first.done);
-  assert.deepEqual(it.acks, [], "조치 완료는 확인을 대신하지 않음");
-  assert.equal(req(s, 1, "ack", { id: "need0001", kind: "ack" }).ok, true, "조치 완료 뒤에도 확인 요청은 남음");
-  // 전체 글 — 올린 뒤 온 팀원은 볼 수만 있고 조치 완료는 못 적음(받는 사람이 아님)
-  post(s, 0, { id: "needAll1", scope: "전체", need: true });
-  s.sheet("사감").put(8, ["", "새사감", "", "", "", "사감"]);
-  s.ctx.issueCodes();
-  const nu = s.sheet("사감").rowsOf(6)[6];
-  assert.ok(s.call({ op: "list", code: nu[2] }).items.some(x => x.id === "needAll1"), "전체 글은 보임");
-  assert.deepEqual(s.call({ op: "ack", code: nu[2], data: { id: "needAll1", kind: "done", memo: "" } }), { ok: false, error: "bad", message: "작성자와 받는 사람만 조치 완료를 적습니다" });
-  assert.equal(list(s, 0).items.find(x => x.id === "needAll1").done, null);
-});
-
-test("ack 조치 완료: 같은 순간 두 사람 — 잠금 안에서 먼저 적힌 한 건만", () => {
-  const s = boot(SIX);
-  post(s, 0, { id: "need0001", scope: "사감", need: true });
-  // 내 요청이 잠금을 잡는 순간, 다른 사람의 조치 완료가 막 적혔다고 흉내
-  s.lock.hook = () => { s.sheet("확인").put(2, ["need0001", "S03", "박사감", "조치 완료", stamp(NOW), "먼저"]); s.lock.hook = null; };
-  const r = req(s, 1, "ack", { id: "need0001", kind: "done", memo: "나중" });
-  assert.deepEqual(r.done, { sid: "S03", name: "박사감", at: stamp(NOW), memo: "먼저" });
-  assert.equal(s.sheet("확인").rowsOf(6).length, 1);
-});
-
-test("ack 조치 완료: 내가 미완료를 읽은 직후 온 다른 사람의 요청은 잠금에 막혀 바쁨 — 다시 보내면 먼저 적힌 한 건(감사 지적 #34)", () => {
-  const s = boot(SIX);
-  post(s, 0, { id: "need0001", scope: "사감", need: true });
-  let inner = null;
-  // 내 요청이 잠금 안에서 글을 읽은 바로 그때(확인 탭은 아직 빔) 박사감의 조치 완료가 도착
-  s.sheet("인계").afterRead = () => { s.sheet("인계").afterRead = null; inner = req(s, 2, "ack", { id: "need0001", kind: "done", memo: "경쟁" }); };
-  const r = req(s, 1, "ack", { id: "need0001", kind: "done", memo: "먼저" });
-  assert.deepEqual(inner, { ok: false, error: "busy", message: "서버가 바쁩니다 — 잠시 뒤 다시 보냅니다" }, "같은 미완료를 둘이 함께 읽지 못함");
-  assert.equal(s.lock.blocked, 1);
-  assert.deepEqual(r.done, { sid: "S02", name: "이사감", at: stamp(NOW), memo: "먼저" });
-  assert.equal(s.sheet("확인").rowsOf(6).length, 1);
-  // 박사감 앱이 다시 보내면 먼저 적힌 한 건을 돌려받고 줄은 늘지 않음
-  assert.deepEqual(req(s, 2, "ack", { id: "need0001", kind: "done", memo: "경쟁" }).done, r.done);
-  assert.equal(s.sheet("확인").rowsOf(6).length, 1);
-  assert.equal(s.lock.held, s.lock.released);
-  assert.equal(s.lock.cur, null, "잠금이 남지 않음");
-});
-
-test("저장 뒤 flush 실패 — 응답은 서버 오류, 잠금은 풀리고, 다시 보내면 같은 한 건(글·조치 완료·확인·더하기, 감사 지적 #34)", () => {
+test("저장 뒤 flush 실패 — 응답은 서버 오류, 잠금은 풀리고, 다시 보내면 같은 한 건(글·조치·끝내기·확인·더하기, 감사 지적 #34)", () => {
   const s = boot(SIX);
   const fails = r => assert.deepEqual(r, { ok: false, error: "server" });
   // 글 — 줄은 이미 들어갔고 앱은 응답을 못 받음 → 같은 번호로 다시 보내면 ok(같은 사람·같은 처음 값), 줄은 한 줄
@@ -872,11 +822,15 @@ test("저장 뒤 flush 실패 — 응답은 서버 오류, 잠금은 풀리고, 
   assert.equal(p.ok, true);
   assert.equal(p.item.id, "need0001");
   assert.equal(s.sheet("인계").rowsOf(16).filter(r => r[0] === "need0001").length, 1);
-  // 조치 완료
+  // 조치 — 같은 요청 번호로 다시 보내면 같은 결과(확인 줄과 조치 줄이 한 번에 들어감)
   s.failFlush = 1;
-  fails(req(s, 1, "ack", { id: "need0001", kind: "done", memo: "끝" }));
-  const d = req(s, 1, "ack", { id: "need0001", kind: "done", memo: "끝" });
-  assert.deepEqual(d.done, { sid: "S02", name: "이사감", at: stamp(NOW), memo: "끝" });
+  fails(act(s, 1, "need0001", "끝"));
+  const d = act(s, 1, "need0001", "끝");
+  assert.deepEqual(d.item.dones, [{ sid: "S02", name: "이사감", at: stamp(NOW), memo: "끝", ph: [] }]);
+  // 끝내기
+  s.failFlush = 1;
+  fails(req(s, 0, "close", { id: "need0001", req: RQ("cl"), memo: "마무리" }));
+  assert.deepEqual(req(s, 0, "close", { id: "need0001", req: RQ("cl"), memo: "마무리" }).item.close, { sid: "S01", name: "김사감", at: stamp(NOW), memo: "마무리" });
   // 확인
   s.failFlush = 1;
   fails(req(s, 2, "ack", { id: "need0001", kind: "ack" }));
@@ -889,13 +843,14 @@ test("저장 뒤 flush 실패 — 응답은 서버 오류, 잠금은 풀리고, 
   assert.ok(a.item.to.some(x => x.id === "S04"));
   const rows = s.sheet("확인").rowsOf(6);
   assert.equal(rows.filter(r => r[3] === "조치 완료").length, 1);
-  assert.equal(rows.filter(r => r[3] === "확인").length, 1);
+  assert.equal(rows.filter(r => r[3] === "끝냄").length, 1);
+  assert.equal(rows.filter(r => r[3] === "확인").length, 2, "조치와 함께 든 확인 + 따로 누른 확인");
   assert.equal(rows.filter(r => r[3] === "더함").length, 1);
   assert.equal(s.lock.held, s.lock.released);
   assert.equal(s.lock.cur, null);
 });
 
-test("취소된 글 — 권한이 없는 확인·조치 완료·더하기는 취소됐어도 거절, 권한이 있으면 ok(아무것도 쓰지 않음)(삭제와 같은 순서, 제미나이)", () => {
+test("취소된 글 — 권한이 없는 확인·조치·끝내기·더하기는 취소됐어도 거절, 권한이 있으면 ok(아무것도 쓰지 않음)(삭제와 같은 순서, 제미나이)", () => {
   const s = boot(SIX);
   post(s, 0, { id: "allNeed1", scope: "전체", need: true });
   assert.equal(req(s, 0, "withdraw", { id: "allNeed1" }).ok, true);
@@ -905,20 +860,22 @@ test("취소된 글 — 권한이 없는 확인·조치 완료·더하기는 취
   const late = s.sheet("사감").rowsOf(6)[6][2];
   const as = (op, data) => s.call({ op, code: late, data });
   assert.deepEqual(as("ack", { id: "allNeed1", kind: "ack" }), { ok: false, error: "bad", message: "받는 사람만 확인합니다" });
-  assert.deepEqual(as("ack", { id: "allNeed1", kind: "done", memo: "" }), { ok: false, error: "bad", message: "작성자와 받는 사람만 조치 완료를 적습니다" });
+  assert.deepEqual(as("act", { id: "allNeed1", req: RQ("late"), memo: "끝" }), { ok: false, error: "bad", message: "받는 사람만 조치를 적습니다" });
+  assert.deepEqual(as("close", { id: "allNeed1", req: RQ("late"), memo: "끝" }), { ok: false, error: "forbidden", message: "작성자만 끝낼 수 있습니다" });
   assert.deepEqual(req(s, 0, "ack", { id: "allNeed1", kind: "ack" }), { ok: false, error: "bad", message: "내 글은 확인하지 않습니다" });
   assert.deepEqual(req(s, 1, "addto", { id: "allNeed1", req: "REQ00000001", ids: ["S03"] }), { ok: false, error: "forbidden", message: "작성자만 받는 사람을 더할 수 있습니다" });
   // 권한이 있으면 ok, 쓰지 않음
   const okOnly = r => [r.ok, r.error, r.done, r.item];
   assert.deepEqual(okOnly(req(s, 1, "ack", { id: "allNeed1", kind: "ack" })), [true, undefined, undefined, undefined]);
-  assert.deepEqual(okOnly(req(s, 1, "ack", { id: "allNeed1", kind: "done", memo: "" })), [true, undefined, undefined, undefined]);
+  assert.deepEqual(okOnly(act(s, 1, "allNeed1", "끝")), [true, undefined, undefined, undefined]);
+  assert.deepEqual(okOnly(req(s, 0, "close", { id: "allNeed1", req: RQ("c"), memo: "끝" })), [true, undefined, undefined, undefined]);
   assert.deepEqual(okOnly(req(s, 0, "addto", { id: "allNeed1", req: "REQ00000001", ids: ["S03"] })), [true, undefined, undefined, undefined]);
   assert.equal(s.sheet("확인").rowsOf(6).length, 0);
 });
 
 // ── 받는 사람 더하기 ────────────────────────────────────────
 
-test("addto: 작성자만 더함 — 확인 탭 한 줄(받는 사람 칸은 처음 값 그대로), 더해진 사람은 보고 확인·조치 완료 가능", () => {
+test("addto: 작성자만 더함 — 확인 탭 한 줄(받는 사람 칸은 처음 값 그대로), 더해진 사람은 보고 확인·조치 가능", () => {
   const s = boot(SIX);
   post(s, 0, { id: "pDir0001", scope: "직접", to: ["S04"], need: true });
   assert.deepEqual(ids(list(s, 5)), []);
@@ -934,7 +891,7 @@ test("addto: 작성자만 더함 — 확인 탭 한 줄(받는 사람 칸은 처
   assert.deepEqual(ids(list(s, 5)), ["pDir0001"]);
   assert.deepEqual(list(s, 5).items[0], r.item);
   assert.equal(req(s, 5, "ack", { id: "pDir0001", kind: "ack" }).ok, true);
-  assert.equal(req(s, 5, "ack", { id: "pDir0001", kind: "done" }).ok, true);
+  assert.equal(act(s, 5, "pDir0001", "끝").ok, true);
   // 같은 요청 번호 재전송은 그대로, 다른 사람이면 거절
   assert.equal(req(s, 0, "addto", { id: "pDir0001", req: "addreq0001", ids: ["S02", "S06"] }).ok, true);
   assert.equal(req(s, 0, "addto", { id: "pDir0001", req: "addreq0001", ids: ["S03"] }).message, "같은 요청 번호로 다른 팀원을 더했습니다 — 다시 골라 주세요");
@@ -960,12 +917,27 @@ test("addto: 권한·거절 — 받는 사람(볼 수 있음)은 forbidden, 숨�
     assert.equal(req(s, 0, "addto", bad).error, "bad", JSON.stringify(bad));
   }
   assert.equal(s.sheet("확인").rowsOf(6).length, 0);
-  // 20명까지
-  const big = boot(Array.from({ length: 23 }, (_, i) => "팀원" + i));
+  // 더하는 사람은 처음 명단과 따로 모두 20명까지(설계 4 — 직접 20명 + 더함 20명)
+  const big = boot(Array.from({ length: 45 }, (_, i) => "팀원" + i));
   const all = toFor(big, 0, "전체");
-  post(big, 0, { id: "big00001", scope: "직접", to: all.slice(0, 19) });
-  assert.equal(req(big, 0, "addto", { id: "big00001", req: "reqbig0001", ids: all.slice(19, 21) }).message, "받는 사람은 20명까지입니다");
-  assert.equal(req(big, 0, "addto", { id: "big00001", req: "reqbig0002", ids: all.slice(19, 20) }).ok, true);
+  post(big, 0, { id: "big00001", scope: "직접", to: all.slice(0, 20) });
+  assert.equal(req(big, 0, "addto", { id: "big00001", req: "reqbig0002", ids: all.slice(20, 35) }).ok, true, "처음 20명이어도 더할 수 있음");
+  assert.equal(req(big, 0, "addto", { id: "big00001", req: "reqbig0003", ids: all.slice(35, 41) }).message, "더하는 사람은 모두 20명까지입니다");
+  const r4 = req(big, 0, "addto", { id: "big00001", req: "reqbig0004", ids: all.slice(35, 40) });
+  assert.deepEqual([r4.ok, r4.item.to.length], [true, 40]);
+  // 시트에 손으로 넣은(검증 값이 맞는) 21번째 더함 줄은 받지 않음 — 목록·명단이 같은 기준
+  const at = stamp(big.clock.now), idsS = all[40], rq = "reqbig0005";
+  big.sheet("확인").put(big.sheet("확인").getLastRow() + 1, ["big00001", "S01", "팀원0", "더함", at, rq + "|" + idsS + "|" + big.ctx.addCheck_("big00001", "S01", rq, idsS), "", ""]);
+  assert.equal(req(big, 0, "list", {}).items.find(x => x.id === "big00001").to.length, 40);
+  // 묶음 50명 + 더함 20명 = 70명까지(설계 4) — 70번째 더한 사람도 목록에서 그 글을 봄
+  const grp = boot(Array.from({ length: 75 }, (_, i) => (i < 51 ? "사감" + i : ["교사" + i, "교사"])));
+  const g = toFor(grp, 0, "사감"), t = toFor(grp, 0, "교사");
+  assert.equal(g.length, 50);
+  assert.equal(post(grp, 0, { id: "grp00001", scope: "사감", to: g }).ok, true);
+  assert.equal(req(grp, 0, "addto", { id: "grp00001", req: "reqgrp0001", ids: t.slice(0, 20) }).ok, true);
+  assert.equal(req(grp, 0, "addto", { id: "grp00001", req: "reqgrp0002", ids: t.slice(20, 21) }).message, "더하는 사람은 모두 20명까지입니다");
+  assert.equal(req(grp, 0, "list", {}).items.find(x => x.id === "grp00001").to.length, 70);
+  assert.ok(req(grp, 69, "list", {}).items.some(x => x.id === "grp00001"));
 });
 
 test("addto: 시트에서 손댄 더함 줄·다른 사람 이름의 더함 줄은 무시, 취소된 글은 ok만, 쓰기 실패는 반쪽 없음", () => {
@@ -1034,7 +1006,7 @@ test("list: 14일 안·최신순·첫 줄 우선·이상한 줄 건너뜀", () =
   assert.equal(l.items[1].body, "처음");
 });
 
-test("list: 확인 줄 — 목록에 있는 글만, 종류·ID 이상한 줄과 겹친 줄은 뺌, 조치 완료는 따로 첫 한 건", () => {
+test("list: 확인 줄 — 목록에 있는 글만, 종류·ID 이상한 줄과 겹친 줄은 뺌, 조치는 받는 사람마다 따로 첫 한 건", () => {
   const s = boot();
   s.sheet("인계").put(2, HO3(s, { id: "constructor", at: stamp(NOW - 1000), scope: "직접", to: "S02", need: "예" }));
   const ak = s.sheet("확인");
@@ -1047,7 +1019,7 @@ test("list: 확인 줄 — 목록에 있는 글만, 종류·ID 이상한 줄과 
     ["__proto__", "S02", "이사감", "확인", stamp(NOW), ""]].forEach((r, i) => ak.put(i + 2, r));
   const it = list(s, 0).items[0];
   assert.deepEqual(it.acks, [{ sid: "S02", name: "이사감", at: stamp(NOW) }]);
-  assert.deepEqual(it.done, { sid: "S02", name: "이사감", at: stamp(NOW), memo: "끝" });
+  assert.deepEqual(it.dones, [{ sid: "S02", name: "이사감", at: stamp(NOW), memo: "끝", ph: [] }]);
 });
 
 test("list: 최근 글은 합계 400개까지, 최신 것", () => {
@@ -1170,8 +1142,20 @@ test("cleanupOld·cleanupOldConfirm: 판 3의 정상 미조치 글은 1년이 �
     ak.put(43, ["openold1", "S02", "이사감", "확인", stamp(NOW - 400 * DAY), ""]);
     ak.put(44, ["openold1", "S01", "김사감", "더함", stamp(NOW - 400 * DAY), "reqabc123|S03|x"]);
     ak.put(45, ["doneold1", "S02", "이사감", "조치 완료", stamp(NOW - 400 * DAY), ""]);
+    // 판정할 수 없는 옛 글 — 조치 필요 칸이 지워짐(검증 깨짐)·판 칸이 바뀜·같은 번호 두 줄·상태 칸 이상은 남김(제미나이 지적)
+    const old = stamp(NOW - 400 * DAY), brk = HO3(s, { id: "brkneed1", at: old, to: "S02", need: "예" }), bv = HO3(s, { id: "brkver01", at: old, to: "S02", need: "" });
+    brk[14] = "";
+    bv[10] = "5";
+    sh.put(46, brk);
+    sh.put(47, bv);
+    sh.put(48, HO3(s, { id: "dupold01", at: old, to: "S02", need: "" }));
+    sh.put(49, HO3(s, { id: "dupold01", at: old, to: "S02", need: "", st: "취소" }));
+    sh.put(50, HO3(s, { id: "oddst001", at: old, to: "S02", need: "", st: "보류" }));
+    ak.put(46, ["dupold01", "S02", "이사감", "확인", old, ""]);
     if (fn === "cleanupOld") s.trigger(fn); else s.ctx[fn]();
     const hs = sh.rowsOf(16).map(r => r[0]);
+    assert.deepEqual(["brkneed1", "brkver01", "dupold01", "oddst001"].map(id => hs.filter(x => x === id).length), [1, 1, 2, 1], fn);
+    assert.equal(ak.rowsOf(6).filter(r => r[0] === "dupold01").length, 1, fn);
     assert.ok(hs.includes("openold1"), fn);
     assert.ok(!hs.includes("doneold1") && !hs.includes("wdopen01") && !hs.includes("old0000"), fn);
     assert.deepEqual(ak.rowsOf(6).filter(r => r[0] === "openold1").map(r => r[3]), ["확인", "더함"], fn);
@@ -1256,7 +1240,7 @@ test("같은 글 번호가 여러 줄 — 작성자에게만 깨진 글로, 받�
   s.sheet("인계").put(3, r.slice());
   s.sheet("확인").put(2, ["dupl0001", "S02", "이사감", "확인", stamp(NOW + 1000), ""]);
   const it = list(s, 0).items.find(x => x.id === "dupl0001");
-  assert.deepEqual([it.bad, it.acks, it.done], [true, [], null]);
+  assert.deepEqual([it.bad, it.acks, it.dones, it.close], [true, [], [], null]);
   assert.deepEqual(ids(list(s, 1)), [], "받는 사람에게도 안 보임");
 });
 
@@ -1294,18 +1278,29 @@ test("setupSheets: 옛 판 시트의 새로 쓸 칸(옛 머리줄 오른쪽)에 
   assert.equal(s.sheet("사감").cells[0][5] ?? "", "", "다른 탭도 그대로");
 });
 
-test("조치 완료 기록 — 글보다 이른 시각·이름 없음·권한 없는 사람의 줄은 무시하고, 맞는 줄 중 가장 이른 것(시트 순서와 상관없이)(감사 지적 #21·#22)", () => {
+test("조치 기록 — 받는 사람마다 맞는 줄 중 가장 이른 한 건(글보다 이른 시각·이름 없음·받는 사람 아닌 사람은 무시, 시트 순서와 상관없이), 작성자의 옛 조치 완료는 끝냄(감사 지적 #21·#22)", () => {
   const s = boot(SIX);
   post(s, 0, { id: "need0001", scope: "직접", to: ["S02", "S03"], need: true });
   const ak = s.sheet("확인");
   ak.put(2, ["need0001", "S02", "이사감", "조치 완료", stamp(NOW - DAY), "글보다 이른"]);
   ak.put(3, ["need0001", "S03", "", "조치 완료", stamp(NOW + 1000), "이름 없음"]);
   ak.put(4, ["need0001", "S04", "최교사", "조치 완료", stamp(NOW + 1000), "받는 사람 아님"]);
-  const done = () => list(s, 0).items.find(x => x.id === "need0001").done;
-  assert.equal(done(), null);
+  const it = () => list(s, 0).items.find(x => x.id === "need0001");
+  assert.deepEqual([it().dones, it().close, it().acks], [[], null, []]);
   ak.put(5, ["need0001", "S03", "박사감", "조치 완료", stamp(NOW + 7200000), "나중"]);
   ak.put(6, ["need0001", "S02", "이사감", "조치 완료", stamp(NOW + 3600000), "먼저"]);
-  assert.deepEqual(done(), { sid: "S02", name: "이사감", at: stamp(NOW + 3600000), memo: "먼저" });
+  ak.put(7, ["need0001", "S02", "이사감", "조치 완료", stamp(NOW + 9000000), "같은 사람 더 늦은 줄"]);
+  assert.deepEqual(it().dones, [
+    { sid: "S02", name: "이사감", at: stamp(NOW + 3600000), memo: "먼저", ph: [] },
+    { sid: "S03", name: "박사감", at: stamp(NOW + 7200000), memo: "나중", ph: [] }]);
+  // 옛 판 조치에 확인 줄이 없으면 조치 시각을 확인으로
+  assert.deepEqual(it().acks, [{ sid: "S02", name: "이사감", at: stamp(NOW + 3600000) }, { sid: "S03", name: "박사감", at: stamp(NOW + 7200000) }]);
+  assert.equal(it().close, null);
+  // 작성자의 옛 "조치 완료"·"끝냄"은 끝냄(가장 이른 한 건) — 작성자는 조치 목록에 들지 않음
+  ak.put(8, ["need0001", "S01", "김사감", "끝냄", stamp(NOW + 2000), "나중 끝냄"]);
+  ak.put(9, ["need0001", "S01", "김사감", "조치 완료", stamp(NOW + 1000), "옛 판 작성자 완료"]);
+  assert.deepEqual(it().close, { sid: "S01", name: "김사감", at: stamp(NOW + 1000), memo: "옛 판 작성자 완료" });
+  assert.equal(it().dones.length, 2);
 });
 
 test("점검 모드 — 요청을 처리하는 사이 켜면 목록은 본문을 내보내지 않고, 잠금을 기다리던 쓰기는 쓰지 않음(감사 지적 #23)", () => {
