@@ -23,6 +23,7 @@ const NEW_SCRIPT = Buffer.from("/* 다음 판 업무 공유 */");
 const DEPLOYED_SCRIPTS = {
   "handover.js": "a272399f5c85d442b5ba673f4a53cd0fddee5176beed3fb8747786e42bd6e560",
   "handover-5.js": "312a6e994b0c9dbd8175b126cca9e5be5fbfb6a20103f1f7e0b772c2716a38c8",
+  "handover-6.js": "13ae3aef4eb80e7de63583960a128d834293f55ff1432037a7c2020141f6678d",
 };
 
 const keyOf = r => (typeof r === "string" ? r : r.url);
