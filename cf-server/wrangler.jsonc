@@ -1,0 +1,14 @@
+// 업무 공유 서버(Cloudflare Worker + Durable Object + R2) 설정 — 이름만 두고 주소·계정 ID는 넣지 않음(공개 저장소)
+{
+  "name": "worklog-share",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-08-23",
+  "compatibility_flags": ["durable_object_io_tasks_prevent_eviction"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": { "ALLOWED_ORIGIN": "https://handomitoty26.github.io" },
+  "durable_objects": { "bindings": [{ "name": "BOARD", "class_name": "Board" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Board"] }],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "worklog-share-files" }],
+  "observability": { "enabled": true }
+}

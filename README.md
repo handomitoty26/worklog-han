@@ -30,7 +30,9 @@
 ```
 /
 ├── index.html            ← 메인 앱
-├── handover.js           ← 업무 공유(📨) — index.html이 handover.js?v=4로 부른다
+├── handover-7.js         ← 업무 공유(📨) 지금 판 — index.html이 부르고 서비스 워커가 지문으로 고정
+├── handover.js·handover-5.js·handover-6.js ← 옛 판(이미 배포한 파일이라 지우지도 고치지도 않음)
+├── cf-server/            ← 업무 공유 서버(Cloudflare Worker·Durable Object·R2)와 관리 도구 — Pages에 올리지 않음
 ├── manifest.json         ← PWA 매니페스트
 ├── service-worker.js     ← 오프라인 캐싱(판마다 화면·업무 공유 지문 고정)
 ├── icons/
@@ -57,7 +59,7 @@
 
 ```
 index.html
-handover.js
+handover-7.js
 manifest.json
 service-worker.js
 icons/icons8-home2-192.png
@@ -135,7 +137,13 @@ icons/icons8-home2-512.png
 - **백업 권장**: ⚙️ 설정 → 전체 백업 내보내기로 정기적으로 백업하세요
 - **방배정 명단**: ⚙️ 설정 → 방배정 엑셀 불러오기로 매년 초 갱신
 - **사진 등록**: ⚙️ 설정 → 사진팩(JSON) 불러오기 또는 PDF 직접 불러오기
-- **오프라인**: 한 번 접속 후엔 인터넷 없이도 핵심 기능 사용 가능 — ⚙️ 설정 → 연동 파일 저장 상태의 "📴 오프라인 준비: 됨 · 판 v9"로 확인(새 태블릿은 인터넷이 되는 곳에서 앱을 닫았다가 다시 열면 준비됨)
+- **오프라인**: 한 번 접속 후엔 인터넷 없이도 핵심 기능 사용 가능 — ⚙️ 설정 → 연동 파일 저장 상태의 "📴 오프라인 준비: 됨 · 판 v12"로 확인(판 번호는 `service-worker.js`의 `CACHE_NAME`)(새 태블릿은 인터넷이 되는 곳에서 앱을 닫았다가 다시 열면 준비됨)
+
+### 업무 공유 서버(DORM-SHARE-CF)
+
+- 서버는 `cf-server/`(Cloudflare Worker `worklog-share` + Durable Object + R2)다. 설치·명단 옮기기·점검은 `node cf-server/admin.mjs help`와 `node cf-server/check.mjs` 머리 주석을 따른다.
+- 운영 서버 주소·관리 열쇠·옛 시트 정보는 저장소에 넣지 않는다 — 저장소 밖 설정 폴더(`%USERPROFILE%\.worklog-share`의 `config.json`·`admin.key`)와 Worker 비밀 값에만 둔다. 개인 코드는 그 폴더의 `codes`에만 생긴다.
+- 태블릿은 ⚙️ 설정에서 새 서버 주소(`https://worklog-share.○○○.workers.dev`)와 개인 코드를 적는다. 옛 Apps Script 주소가 남아 있으면 아무것도 보내지 않고 "새 서버 주소로 바꿔 주세요"만 띄운다.
 
 ### 새 판으로 바꿀 때(서비스 워커 — WORKLOG-SW-ATOMIC)
 

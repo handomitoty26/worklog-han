@@ -7,10 +7,10 @@
      지금 화면은 다시 열지 않고 새 화면은 다음 실행부터). 켜지면 번호가 더 낮은 이 앱 판 캐시만 지운다(설치 중인 더 새 판은 그대로).
    - CDN 라이브러리(엑셀·PDF·한글·글꼴)는 판과 상관없이 오래 두는 라이브러리 캐시에(주소에 판이 박혀 내용이 안 바뀜). 옛 판 캐시의 사본은 옮겨 온다.
    - 업무 공유 스크립트를 고칠 땐 새 파일 이름으로(옛 파일 내용은 그대로 — Pages는 ?v=를 무시한다). 되돌리기도 새 판으로만.
-   - Google 인증·Drive API·Apps Script: 서비스 워커가 손대지 않음
+   - Google 인증·Drive API·업무 공유 서버(POST): 서비스 워커가 손대지 않음
    ===================================================== */
 
-const CACHE_NAME = 'pwa-worklog-han-v11-89a7a79f';
+const CACHE_NAME = 'pwa-worklog-han-v12-b04cf7c7';
 /* 이 앱 캐시 판정 — 같은 주소의 다른 기숙사 앱 캐시는 지우지 않는다(원본 규칙: ROSA scripts/dorm-pwa) */
 const OWN_PREFIXES = ['pwa-worklog-han-v', 'dormitory-journal-v'];
 function isOwnCache(key) {
@@ -22,8 +22,8 @@ const LIB_CACHE = 'pwa-worklog-han-lib';
 
 /* 이번 판의 필수 묶음과 지문(SHA-256, 16진수) — 설치는 script → shell 순서로 저장한다 */
 const RELEASE = {
-  script: ['./handover-6.js', '13ae3aef4eb80e7de63583960a128d834293f55ff1432037a7c2020141f6678d'],
-  shell: ['./index.html', '89a7a79f5d80a49988400e4bcd0ae8a228b7e965e10d3adb2716d785b636466c'],
+  script: ['./handover-7.js', '55b025469e79c9709f897149d92c84639bfcf049d9358581c9b3beaf6a684aef'],
+  shell: ['./index.html', 'b04cf7c7b81572cce3cf6b9c2eb399e59d6bc04ce5767acf73d1dcb19d62616a'],
 };
 /* 있으면 좋은 이 앱 파일(실패해도 설치를 막지 않음) */
 const EXTRAS = ['./manifest.json', './icons/icons8-home2-192.png', './icons/icons8-home2-512.png'];
