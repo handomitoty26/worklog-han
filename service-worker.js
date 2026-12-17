@@ -10,7 +10,7 @@
    - Google 인증·Drive API·업무 공유 서버(POST): 서비스 워커가 손대지 않음
    ===================================================== */
 
-const CACHE_NAME = 'pwa-worklog-han-v12-b04cf7c7';
+const CACHE_NAME = 'pwa-worklog-han-v13-08de8895';
 /* 이 앱 캐시 판정 — 같은 주소의 다른 기숙사 앱 캐시는 지우지 않는다(원본 규칙: ROSA scripts/dorm-pwa) */
 const OWN_PREFIXES = ['pwa-worklog-han-v', 'dormitory-journal-v'];
 function isOwnCache(key) {
@@ -23,7 +23,7 @@ const LIB_CACHE = 'pwa-worklog-han-lib';
 /* 이번 판의 필수 묶음과 지문(SHA-256, 16진수) — 설치는 script → shell 순서로 저장한다 */
 const RELEASE = {
   script: ['./handover-7.js', '55b025469e79c9709f897149d92c84639bfcf049d9358581c9b3beaf6a684aef'],
-  shell: ['./index.html', 'b04cf7c7b81572cce3cf6b9c2eb399e59d6bc04ce5767acf73d1dcb19d62616a'],
+  shell: ['./index.html', '08de8895ad544bf2be887eccf129701a8dc40a533f5d9d15be0250032bf44aa0'],
 };
 /* 있으면 좋은 이 앱 파일(실패해도 설치를 막지 않음) */
 const EXTRAS = ['./manifest.json', './icons/icons8-home2-192.png', './icons/icons8-home2-512.png'];

@@ -11,9 +11,9 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="기숙사관리일지프로그램v1">
-    <link rel="apple-touch-icon" href="icons/icon-192.png">
-    <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-    <link rel="icon" type="image/png" sizes="512x512" href="icons/icon-512.png">
+    <link rel="apple-touch-icon" href="icons/icons8-home2-192.png">
+    <link rel="icon" type="image/png" sizes="192x192" href="icons/icons8-home2-192.png">
+    <link rel="icon" type="image/png" sizes="512x512" href="icons/icons8-home2-512.png">
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pako/2.1.0/pako.min.js"></script>
@@ -1098,44 +1098,58 @@ function save(){ try{localStorage.setItem(DATA_KEY,JSON.stringify(DB));return tr
   toast("저장 공간 부족 — 백업 후 정리하세요");return false;} }
 
 /* ===== 사진 IndexedDB ===== */
-let _idb=null;
-function idb(){return new Promise((res,rej)=>{
-  if(_idb)return res(_idb);
+let _idb=null, _idbReq=null; // _idbReq — 끝나지 않은 열기 요청 하나: 뒤 요청은 앞 요청 뒤에 줄을 서므로(대기열) 겹쳐 열지 않고 연결도 하나만 생긴다
+function idb(){
+  if(_idb)return Promise.resolve(_idb);
+  if(_idbReq)return _idbReq.p; // 열고 있으면 같은 요청을 기다리고, 막혀서 이미 실패한 요청이 남아 있으면 줄 서지 않고 그 실패를 바로 돌려줌
+  const q={}; _idbReq=q;
+  q.p=new Promise((res,rej)=>{try{
   const r=indexedDB.open("dormPhotos",2);
   r.onupgradeneeded=e=>{const db=e.target.result;
     if(!db.objectStoreNames.contains("photos"))db.createObjectStore("photos");
     if(!db.objectStoreNames.contains("memos"))db.createObjectStore("memos");};
-  r.onsuccess=e=>{_idb=e.target.result;res(_idb);};
-  r.onerror=e=>rej(e);
-});}
+  r.onsuccess=e=>{const db=e.target.result; if(_idbReq===q)_idbReq=null;
+    db.onversionchange=()=>{db.close();if(_idb===db)_idb=null;}; // 다른 판이 DB 버전을 올리면 이 연결을 닫고 다음에 다시 연다
+    db.onclose=()=>{if(_idb===db)_idb=null;}; // 브라우저가 연결을 끊으면(저장 공간 정리 등) 다음 쓰기·읽기는 새로 연다
+    _idb=db;res(db);};
+  r.onerror=e=>{if(_idbReq===q)_idbReq=null; rej(e);};
+  r.onblocked=()=>rej(new Error("blocked")); // 다른 창의 옛 연결이 막으면 기다리지 않고 실패(나중에 열리면 위에서 붙잡아 다음에 씀)
+  }catch(e){if(_idbReq===q)_idbReq=null; rej(e);}});
+  return q.p;}
+/* 쓰기 — 트랜잭션이 끝나야(complete) 저장된 것: 저장 공간 오류는 요청이 성공한 뒤 트랜잭션 중단(abort)으로 온다.
+   중단·DB 열기 실패·예외는 false — 거부하지 않아 부르는 곳이 엉뚱한 오류 문구로 빠지지 않음(WORKLOG-PHOTO-SAVE) */
+async function idbWrite(store,op){try{const db=await idb();return await new Promise((res)=>{
+  const tx=db.transaction(store,"readwrite"); tx.oncomplete=()=>res(true); tx.onabort=()=>res(false); op(tx.objectStore(store));});}
+  catch(e){if(e&&e.name==="InvalidStateError")_idb=null; return false;}} // 닫힌 연결이면 붙잡아 둔 것을 버려 다음 쓰기는 새로 연다
 async function memoImgGet(id){try{const db=await idb();return await new Promise((res)=>{
   const t=db.transaction("memos","readonly").objectStore("memos").get(id);
   t.onsuccess=()=>res(t.result||null);t.onerror=()=>res(null);});}catch(e){return null;}}
-async function memoImgSet(id,data){const db=await idb();return new Promise((res)=>{
-  const t=db.transaction("memos","readwrite").objectStore("memos").put(data,id);
-  t.onsuccess=()=>res(true);t.onerror=()=>res(false);});}
-async function memoImgDel(id){const db=await idb();return new Promise((res)=>{
-  const t=db.transaction("memos","readwrite").objectStore("memos").delete(id);
-  t.onsuccess=()=>res(true);t.onerror=()=>res(false);});}
+/* 메모 그림 확인 — 읽지 못함(undefined)과 없음(null)을 가른다: 수정 저장이 옛 그림을 덮기 전에 씀(WORKLOG-PHOTO-SAVE) */
+async function memoImgPeek(id){try{const db=await idb();return await new Promise((res)=>{
+  const t=db.transaction("memos","readonly").objectStore("memos").get(id);
+  t.onsuccess=()=>res(t.result==null?null:t.result);t.onerror=()=>res(undefined);});}catch(e){return undefined;}}
+async function memoImgSet(id,data){return idbWrite("memos",s=>s.put(data,id));}
+async function memoImgDel(id){return idbWrite("memos",s=>s.delete(id));}
 async function memoImgAll(){try{const db=await idb();return await new Promise((res)=>{
   const out={};const st=db.transaction("memos","readonly").objectStore("memos");
   const c=st.openCursor();c.onsuccess=e=>{const cur=e.target.result;if(cur){out[cur.key]=cur.value;cur.continue();}else res(out);};c.onerror=()=>res(out);});}catch(e){return {};}}
-async function memoImgClear(){const db=await idb();return new Promise((res)=>{
-  const t=db.transaction("memos","readwrite").objectStore("memos").clear();
-  t.onsuccess=()=>res(true);t.onerror=()=>res(false);});}
+async function memoImgClear(){return idbWrite("memos",s=>s.clear());}
 async function photoGet(hak){try{const db=await idb();return await new Promise((res)=>{
   const t=db.transaction("photos","readonly").objectStore("photos").get(hak);
   t.onsuccess=()=>res(t.result||null); t.onerror=()=>res(null);});}catch(e){return null;}}
-async function photoSet(hak,data){const db=await idb();return new Promise((res)=>{
-  const t=db.transaction("photos","readwrite").objectStore("photos").put(data,hak);
-  t.onsuccess=()=>res(true);t.onerror=()=>res(false);});}
+async function photoSet(hak,data){return idbWrite("photos",s=>s.put(data,hak));}
 async function photoAll(){try{const db=await idb();return await new Promise((res)=>{
   const out={}; const st=db.transaction("photos","readonly").objectStore("photos");
   const c=st.openCursor(); c.onsuccess=e=>{const cur=e.target.result;
     if(cur){out[cur.key]=cur.value;cur.continue();}else res(out);}; c.onerror=()=>res(out);});}catch(e){return {};}}
-async function photoClear(){const db=await idb();return new Promise((res)=>{
-  const t=db.transaction("photos","readwrite").objectStore("photos").clear();
-  t.onsuccess=()=>res(true);t.onerror=()=>res(false);});}
+async function photoClear(){return idbWrite("photos",s=>s.clear());}
+/* 사진 작업 잠금 — 사진팩·PDF·백업 복원·명단 교체는 한 번에 하나(진행 줄 덮어쓰기·중간 명단 바뀜·복원 섞임 막기) */
+let photoBusy="", photoGen=0; // photoGen — 일괄 작업(복원·명단·사진팩·PDF)이 시작될 때마다 늘어남: 그 전에 고른 사진은 쓰지 않는다
+function photoBusyToast(){toast(photoBusy==="복원"?"복원 중입니다 — 끝난 뒤 다시 해 주세요":photoBusy==="사진"?"사진을 저장하는 중입니다 — 끝난 뒤 다시 해 주세요":"사진을 가져오는 중입니다 — 끝난 뒤 다시 해 주세요");}
+function photoLock(what){if(photoBusy){photoBusyToast();return false;}photoBusy=what;if(what!=="사진")photoGen++;return true;}
+function photoUnlock(){photoBusy="";}
+/* 저장 실패 안내 — 사진팩·PDF가 같은 문구를 씀 */
+function saveFailNote(n){return n?` · 저장 실패 ${n}명 — 태블릿 저장 공간을 확인하세요`:"";}
 
 /* ===== 유틸 ===== */
 function todayStr(){const d=new Date();return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");}
@@ -1523,16 +1537,23 @@ function saveContact(){if(!curStu)return;
     flag:prev.flag||'normal'};save();}
 
 /* 사진 */
-function pickPhoto(){document.getElementById("photo-input").click();}
+function pickPhoto(){if(photoBusy)return photoBusyToast(); document.getElementById("photo-input").click();} // 사진팩·PDF·복원 중에는 찍지 않음 — 진행 중인 작업이 방금 찍은 사진을 지우거나 덮지 않게
 function onPhoto(ev){const f=ev.target.files[0]; if(!f||!curStu)return;
+  if(photoBusy){photoBusyToast();ev.target.value="";return;}
+  const hak=curStu.hak, gen=photoGen; // 고른 때의 학생과 일괄 작업 차례 — 처리 중에 다른 학생을 열어도 이 학번에만 쓰고, 그 사이 복원·명단 교체·가져오기가 있었으면 쓰지 않는다
   const rd=new FileReader();
   rd.onload=e=>{const img=new Image();
     img.onload=async()=>{const max=480;let w=img.width,h=img.height;
       if(w>h&&w>max){h=h*max/w;w=max;}else if(h>max){w=w*max/h;h=max;}
       const cv=document.createElement("canvas");cv.width=w;cv.height=h;cv.getContext("2d").drawImage(img,0,0,w,h);
-      const data=cv.toDataURL("image/jpeg",0.8); await photoSet(curStu.hak,data);
-      const ph=document.getElementById("stu-photo");ph.style.backgroundImage="url('"+data+"')";ph.innerHTML='<div class="ph-edit">변경</div>';
-      const th=document.getElementById("pho-"+curStu.hak); if(th)th.style.backgroundImage="url('"+data+"')";
+      const data=cv.toDataURL("image/jpeg",0.8);
+      if(photoBusy){photoBusyToast();return;} // 처리하는 사이 사진 작업이 시작됐으면 쓰지 않음
+      if(gen!==photoGen){toast("그 사이 명단·사진을 바꿔 저장하지 않았습니다 — 다시 찍어 주세요");return;}
+      photoLock("사진"); let ok=false; // 쓰는 동안 일괄 작업이 시작되지 않게
+      try{ok=await photoSet(hak,data);}finally{photoUnlock();}
+      if(!ok){toast("사진 저장 실패 — 태블릿 저장 공간을 확인하세요");return;}
+      if(curStu&&curStu.hak===hak){const ph=document.getElementById("stu-photo");ph.style.backgroundImage="url('"+data+"')";ph.innerHTML='<div class="ph-edit">변경</div>';}
+      const th=document.getElementById("pho-"+hak); if(th)th.style.backgroundImage="url('"+data+"')";
       toast("사진 저장됨");};
     img.src=e.target.result;};
   rd.readAsDataURL(f); ev.target.value="";}
@@ -1917,14 +1938,17 @@ function restoreAcadDay(){
 
 /* ===== 메모장 (펜·수정·가상키보드) ===== */
 let memoCtx=null, memoColor="#1f2d3d", memoErase=false, memoDrawn=false, memoDrawing=false, memoLast=null, curMemoId=null, memoEditingId=null;
-function openMemo(){memoEditingId=null; memoTab("new"); showOv("ov-memo"); requestAnimationFrame(()=>{memoSetupCanvas();renderMemoList();});}
-function memoTab(which){
+let memoLoadTok=0, memoLoading=false; // 수정할 메모의 옛 그림을 불러오는 중이면 그리기를 받지 않음 — 캔버스를 다시 준비하면 늦게 온 그림은 버림
+let memoEditTok=0; // 메모 수정 요청 차례 — 다음 프레임 전에 취소·지우기·메모장 열기·저장이 있으면 옛 그림을 불러오지 않음
+let memoSaving=false; // 메모를 저장하는 동안(그림 저장을 기다림) 다시 저장·취소·다른 메모 수정·지우기·삭제·그리기를 받지 않음 — 중복 메모·입력이 지워지는 것을 막음
+function openMemo(){if(memoSaving)return; memoEditTok++; memoEditingId=null; memoTab("new"); showOv("ov-memo"); requestAnimationFrame(()=>{if(!memoSaving)memoSetupCanvas();renderMemoList();});}
+function memoTab(which){if(which==="new"&&memoSaving)return; // 저장 중에는 작성 탭이 캔버스를 지우지 않음
   document.getElementById("memo-tab-new").classList.toggle("on",which==="new");
   document.getElementById("memo-tab-list").classList.toggle("on",which==="list");
   document.getElementById("memo-new").classList.toggle("on",which==="new");
   document.getElementById("memo-listpane").classList.toggle("on",which==="list");
   if(which==="list")renderMemoList();
-  else requestAnimationFrame(memoSetupCanvas);
+  else requestAnimationFrame(()=>{if(!memoSaving)memoSetupCanvas();}); // 예약된 준비도 저장 중이면 하지 않음
 }
 function memoSetupCanvas(clearCanvas){
   const cv=document.getElementById("memo-canvas"); if(!cv)return;
@@ -1932,10 +1956,10 @@ function memoSetupCanvas(clearCanvas){
   cv.width=W*dpr; cv.height=H*dpr;
   memoCtx=cv.getContext("2d"); memoCtx.setTransform(dpr,0,0,dpr,0,0);
   if(clearCanvas!==false){memoCtx.fillStyle="#fff"; memoCtx.fillRect(0,0,W,H);}
-  memoCtx.lineCap="round"; memoCtx.lineJoin="round"; memoDrawn=false;
+  memoCtx.lineCap="round"; memoCtx.lineJoin="round"; memoDrawn=false; memoDrawing=false; memoLoadTok++; memoLoading=false;
   const pos=e=>{const r=cv.getBoundingClientRect();return{x:e.clientX-r.left,y:e.clientY-r.top};};
-  cv.onpointerdown=e=>{e.preventDefault();memoDrawing=true;memoLast=pos(e);try{cv.setPointerCapture(e.pointerId);}catch(_){}};
-  cv.onpointermove=e=>{if(!memoDrawing)return;e.preventDefault();const p=pos(e);
+  cv.onpointerdown=e=>{e.preventDefault();if(memoLoading||memoSaving)return;memoDrawing=true;memoLast=pos(e);try{cv.setPointerCapture(e.pointerId);}catch(_){}};
+  cv.onpointermove=e=>{if(!memoDrawing||memoLoading||memoSaving)return;e.preventDefault();const p=pos(e);
     memoCtx.strokeStyle=memoErase?"#fff":memoColor;
     memoCtx.lineWidth=memoErase?+document.getElementById("memo-size").value*5:+document.getElementById("memo-size").value;
     memoCtx.beginPath();memoCtx.moveTo(memoLast.x,memoLast.y);memoCtx.lineTo(p.x,p.y);memoCtx.stroke();
@@ -1944,39 +1968,52 @@ function memoSetupCanvas(clearCanvas){
 }
 function memoPen(btn,c){memoColor=c;memoErase=false;document.querySelectorAll("#memo-new .mt").forEach(b=>b.classList.remove("act"));btn.classList.add("act");}
 function memoEraser(btn){memoErase=true;document.querySelectorAll("#memo-new .mt").forEach(b=>b.classList.remove("act"));btn.classList.add("act");}
-function memoClear(){memoSetupCanvas();}
-async function saveMemo(){
+function memoClear(){if(memoSaving)return; memoEditTok++; memoSetupCanvas();}
+async function saveMemo(){if(memoSaving)return;
+  if(photoBusy==="복원"){photoBusyToast();return;} // 복원이 메모 그림을 지우는 중 — 입력은 그대로 두고 끝난 뒤 다시
+  memoSaving=true; memoDrawing=false; try{await saveMemoNow();}finally{memoSaving=false;}} // 펜을 내린 채 눌러도 그 뒤 획은 받지 않음
+async function saveMemoNow(){
   const text=document.getElementById("memo-text").value.trim();
   if(!text&&!memoDrawn&&!memoEditingId){toast("메모 내용이나 그림을 입력하세요");return;}
-  if(memoEditingId){
-    // 수정 모드
-    const m=DB.memos.find(x=>x.id===memoEditingId); if(!m)return;
-    m.text=text; m.ts=Date.now();
-    if(memoDrawn){try{await memoImgSet(memoEditingId,document.getElementById("memo-canvas").toDataURL("image/jpeg",0.85));m.hasImg=true;}catch(e){}}
-    else if(!memoDrawn&&m.hasImg){/* 이미지 유지 */}
-    save(); memoEditingId=null;
+  // 전부 저장하거나 아무것도 바꾸지 않음 — 그린 그림을 먼저 저장하고, 실패하면 메모를 만들거나 고치지 않고 글·그림 입력을 그대로 둔다(WORKLOG-PHOTO-SAVE)
+  const editing=memoEditingId, m=editing?DB.memos.find(x=>x.id===editing):null; if(editing&&!m)return;
+  const id=editing||uid(), ts=Date.now(), db0=DB; let imgOk=false, prevImg=null;
+  // 먼저 저장한 그림을 전 상태로 — 수정이면 읽어 둔 옛 그림을 다시 쓰고, 옛 그림이 없었거나 새 메모면 지운다
+  const undoImg=async()=>{if(imgOk&&!await(prevImg?memoImgSet(id,prevImg):memoImgDel(id)))toast("저장 공간 부족 — 그림을 되돌리지 못했습니다. 백업 후 정리하세요");};
+  if(memoDrawn){
+    if(editing&&m.hasImg){prevImg=await memoImgPeek(id); // 수정은 같은 키에 덮어쓰므로 옛 그림을 읽어 둠 — 읽지 못하면 덮지 않는다(없음과 구분)
+      if(prevImg===undefined){toast("옛 그림을 읽지 못해 저장하지 않았습니다 — 잠시 뒤 다시 해 주세요");return;}}
+    try{imgOk=await memoImgSet(id,document.getElementById("memo-canvas").toDataURL("image/jpeg",0.85));}catch(e){}
+    if(!imgOk){toast("그림 저장 실패 — 태블릿 저장 공간을 확인하세요(메모는 저장하지 않았습니다)");return;}}
+  if(DB!==db0||(editing&&!DB.memos.includes(m))){toast("그 사이 일지가 바뀌어 메모를 저장하지 않았습니다");await undoImg();return;} // 복원과는 서로 막지만 한 번 더 확인
+  if(editing){
+    // 수정 모드 — 그림을 새로 저장했을 때만 hasImg를 켜고, 그리지 않았으면 옛 그림 그대로. 일지 저장이 실패하면 되돌리고 입력을 그대로 둔다(save()가 안내)
+    const old={text:m.text,ts:m.ts,hasImg:m.hasImg};
+    m.text=text; m.ts=ts; if(imgOk)m.hasImg=true;
+    if(!save()){Object.assign(m,old); await undoImg(); return;} // 일지 저장 실패 — 메모와 그림 모두 전 상태로
+    memoEditingId=null; memoEditTok++;
     document.getElementById("memo-modal-title").textContent="📝 메모장";
     document.getElementById("memo-save-btn").textContent="💾 메모 저장";
     document.getElementById("memo-cancel-edit-btn").style.display="none";
     document.getElementById("memo-text").value=""; memoSetupCanvas();
     toast("메모 수정됨"); memoTab("list");
   }else{
-    const id=uid(),ts=Date.now(); let hasImg=false;
-    if(memoDrawn){try{await memoImgSet(id,document.getElementById("memo-canvas").toDataURL("image/jpeg",0.85));hasImg=true;}catch(e){}}
-    DB.memos.unshift({id,ts,text,hasImg}); save();
-    document.getElementById("memo-text").value=""; memoSetupCanvas();
+    const rec={id,ts,text,hasImg:imgOk}; DB.memos.unshift(rec);
+    if(!save()){DB.memos.splice(DB.memos.indexOf(rec),1); await undoImg(); return;} // 일지 저장 실패 — 메모를 빼고 먼저 저장한 그림도 지움(끝날 때까지 잠금 유지), 입력은 그대로
+    memoEditTok++; document.getElementById("memo-text").value=""; memoSetupCanvas();
     toast("메모 저장됨"); memoTab("list");
   }
 }
-function cancelMemoEdit(){
-  memoEditingId=null;
+function cancelMemoEdit(){if(memoSaving)return;
+  memoEditTok++; memoEditingId=null;
   document.getElementById("memo-modal-title").textContent="📝 메모장";
   document.getElementById("memo-save-btn").textContent="💾 메모 저장";
   document.getElementById("memo-cancel-edit-btn").style.display="none";
   document.getElementById("memo-text").value=""; memoSetupCanvas();
 }
-async function startEditMemo(){
+async function startEditMemo(){if(memoSaving)return;
   const m=DB.memos.find(x=>x.id===curMemoId); if(!m)return;
+  const et=++memoEditTok; // 이 수정 요청의 차례 — 예약된 준비가 돌 때 바뀌었으면(취소·지우기·다른 요청) 아무것도 하지 않음
   memoEditingId=curMemoId; closeOv("ov-memoview");
   document.getElementById("memo-modal-title").textContent="✏️ 메모 수정 중";
   document.getElementById("memo-save-btn").textContent="✅ 수정 저장";
@@ -1985,8 +2022,13 @@ async function startEditMemo(){
   memoTab("new");
   if(!document.getElementById("ov-memo").classList.contains("show"))showOv("ov-memo");
   requestAnimationFrame(async()=>{
+    if(et!==memoEditTok||memoSaving)return;
     memoSetupCanvas();
-    if(m.hasImg){const data=await memoImgGet(m.id);if(data){const img=new Image();img.onload=()=>{memoCtx.drawImage(img,0,0,document.getElementById("memo-canvas").clientWidth,420);memoDrawn=false;};img.src=data;}}
+    if(m.hasImg){const tok=memoLoadTok; memoLoading=true; // 옛 그림이 그려질 때까지 그리기를 받지 않음(그 사이 그린 획이 덮이거나 저장에서 빠지지 않게)
+      const done=()=>{if(tok===memoLoadTok)memoLoading=false;};
+      const data=await memoImgGet(m.id); if(tok!==memoLoadTok)return; if(!data){done();return;}
+      const img=new Image();img.onload=()=>{if(tok!==memoLoadTok)return;memoCtx.drawImage(img,0,0,document.getElementById("memo-canvas").clientWidth,420);memoDrawn=false;memoLoading=false;};
+      img.onerror=done; img.src=data;}
   });
 }
 function memoStamp(ts){const d=new Date(ts);return`${String(d.getMonth()+1).padStart(2,"0")}/${String(d.getDate()).padStart(2,"0")} ${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}`;}
@@ -1999,7 +2041,7 @@ function renderMemoList(){
       <span class="mi-d">${memoStamp(m.ts)}</span><span class="mi-t">${esc(first)}</span>${m.hasImg?'<span class="mi-pen">🖊</span>':""}</div>`;
   }).join("");
 }
-async function viewMemo(id){
+async function viewMemo(id){if(memoSaving)return; // 저장·되돌리기가 끝나기 전에 그림을 읽지 않음
   const m=DB.memos.find(x=>x.id===id);if(!m)return;curMemoId=id;
   document.getElementById("memoview-title").textContent="📝 "+memoStamp(m.ts);
   let h=m.text?`<div style="white-space:pre-wrap;font-size:15px">${esc(m.text)}</div>`:"";
@@ -2007,7 +2049,7 @@ async function viewMemo(id){
   if(!h)h='<div class="empty">내용 없음</div>';
   document.getElementById("memoview-body").innerHTML=h; showOv("ov-memoview");
 }
-async function delCurMemo(){
+async function delCurMemo(){if(memoSaving)return; if(photoBusy==="복원")return photoBusyToast();
   if(!curMemoId)return;if(!confirm("이 메모를 삭제할까요?"))return;
   const m=DB.memos.find(x=>x.id===curMemoId);
   DB.memos=DB.memos.filter(x=>x.id!==curMemoId);save();
@@ -2200,7 +2242,10 @@ function renderDriveStatus(lastName){
 /* 복원 → 전체 로드 후 달력으로 안내 */
 function doRestore(ev){
   const f=ev.target.files[0]; if(!f)return;
+  if(memoSaving){toast("메모를 저장하는 중입니다 — 끝난 뒤 다시 해 주세요");ev.target.value="";return;} // 메모 저장과 복원은 서로 막는다
+  if(!photoLock("복원")){ev.target.value="";return;} // 파일을 고른 때부터 끝까지 한 복원만 — 읽는 사이 다른 복원·사진 작업이 끼지 않게
   const rd=new FileReader();
+  rd.onerror=rd.onabort=()=>{photoUnlock();toast("복원 실패: 파일을 확인하세요");ev.target.value="";};
   rd.onload=async e=>{try{
     const d=JSON.parse(e.target.result);
     if(!d.data||!d.data.contacts){toast("올바른 백업 파일이 아닙니다");ev.target.value="";return;}
@@ -2209,14 +2254,24 @@ function doRestore(ev){
     DB=migrate(d.data);save();
     if(d.roster&&d.roster.students&&d.roster.students.length){rosterMeta=d.roster.meta||rosterMeta;buildRoster(d.roster.students);
       localStorage.setItem(ROSTER_KEY,JSON.stringify({students:STUDENTS,meta:rosterMeta}));}
-    await photoClear(); if(d.photos){for(const k in d.photos){await photoSet(k,d.photos[k]);}}
-    await memoImgClear(); if(d.memoImgs){for(const k in d.memoImgs){await memoImgSet(k,d.memoImgs[k]);}}
+    // 사진·메모 그림 — 지우기·저장 결과를 모아 하나라도 실패하면 알림(WORKLOG-PHOTO-SAVE). 한 묶음으로 확정하기는 따로("백업·복원 안전")
+    const bad=[];
+    if(!await photoClear())bad.push("옛 사진 지우기 실패");
+    let pf=0; if(d.photos){for(const k in d.photos){if(!await photoSet(k,d.photos[k]))pf++;}}
+    if(pf)bad.push(`사진 ${pf}장 저장 실패`);
+    if(!await memoImgClear())bad.push("옛 메모 그림 지우기 실패");
+    let mf=0; const imgOk=new Set();
+    if(d.memoImgs){for(const k in d.memoImgs){if(await memoImgSet(k,d.memoImgs[k]))imgOk.add(k);else mf++;}}
+    if(mf)bad.push(`메모 그림 ${mf}장 저장 실패`);
+    // 그림이 저장되지 않은(실패·백업에 없음) 메모는 펜 표시를 끔 — 없는 그림을 있다고 보이지 않게
+    let fixed=false; for(const m of DB.memos||[]){if(m.hasImg&&!imgOk.has(String(m.id))){m.hasImg=false;fixed=true;}} if(fixed&&!save())bad.push("메모 펜 표시 저장 실패");
     curGrade=1;renderTabs();render();renderRosterStatus();
-    closeOv("ov-data"); toast("복원 완료 — 달력에서 날짜를 선택하세요");
+    closeOv("ov-data"); toast(bad.length?`복원했지만 ${bad.join("·")} — 태블릿 저장 공간을 확인하세요`:"복원 완료 — 달력에서 날짜를 선택하세요");
     openJournal(); openCalendar();
   }catch(err){toast("복원 실패: 파일을 확인하세요");}
+  finally{photoUnlock();}
     ev.target.value="";};
-  rd.readAsText(f);
+  try{rd.readAsText(f);}catch(e){rd.onerror();}
 }
 
 /* 방배정 명단 */
@@ -2243,6 +2298,7 @@ function parseRoster(ev){const f=ev.target.files[0];if(!f)return;
   }catch(err){toast("엑셀을 읽을 수 없습니다");}};
   rd.readAsArrayBuffer(f);}
 function applyRoster(){if(!pendingRoster)return;
+  if(!photoLock("명단"))return; photoUnlock(); // 사진 가져오기·복원 중에는 명단을 바꾸지 않음(이 작업은 바로 끝나므로 확인만)
   if(!confirm(`방배정 명단을 교체할까요? (학생 ${pendingRoster.length}명)\n기존 연락처·사진·기록은 학번 기준으로 유지됩니다.`))return;
   localStorage.setItem(ROSTER_KEY,JSON.stringify({students:pendingRoster,meta:pendingMeta}));
   rosterMeta=pendingMeta;buildRoster(pendingRoster);pendingRoster=null;
@@ -2490,45 +2546,54 @@ function importContacts(ev){const f=ev.target.files[0];if(!f)return;
 
 /* 사진팩(JSON: 학번→이미지) 불러오기 — 권장 */
 function importPhotoPack(ev){const f=ev.target.files[0];if(!f)return;
+  if(!photoLock("사진팩")){ev.target.value="";return;}
   const prog=document.getElementById("photo-progress"); prog.style.display="block"; prog.textContent="사진팩 읽는 중...";
   const rd=new FileReader();
+  rd.onerror=rd.onabort=()=>{photoUnlock();prog.textContent="사진팩(JSON)을 읽을 수 없습니다."; toast("JSON 형식 오류");ev.target.value="";};
   rd.onload=async e=>{try{
     const pack=JSON.parse(e.target.result);
-    const keys=Object.keys(pack); let n=0,skip=0;
+    // 저장 성공·실패를 따로 센다 — 실패는 등록으로 세지 않고, 1건이라도 있으면 진행 줄·토스트에 건수와 할 일(WORKLOG-PHOTO-SAVE)
+    const keys=Object.keys(pack); let n=0,skip=0,fail=0;
     for(const hak of keys){
       const v=pack[hak];
-      if(byHak[hak] && typeof v==="string" && v.indexOf("data:image")===0){ await photoSet(hak,v); n++; }
+      if(byHak[hak] && typeof v==="string" && v.indexOf("data:image")===0){ if(await photoSet(hak,v))n++; else fail++; }
       else skip++;
-      if((n+skip)%40===0)prog.textContent=`등록 중... ${n}명`;
+      if((n+skip+fail)%40===0)prog.textContent=`등록 중... ${n}명${saveFailNote(fail)}`;
     }
-    if(!n){prog.textContent="명단과 맞는 사진이 없습니다."; toast("등록된 사진 없음");ev.target.value="";return;}
+    if(!n){
+      if(fail){prog.textContent=`등록 0명${saveFailNote(fail)}`; toast(`등록 0명${saveFailNote(fail)}`);}
+      else{prog.textContent="명단과 맞는 사진이 없습니다."; toast("등록된 사진 없음");}
+      ev.target.value="";return;}
     render();
-    if(curStu){const d=await photoGet(curStu.hak),ph=document.getElementById("stu-photo");
-      if(d){ph.style.backgroundImage="url('"+d+"')";ph.innerHTML='<div class="ph-edit">변경</div>';}}
-    prog.textContent=`완료: 사진 ${n}명 등록${skip?` · 제외 ${skip}`:""}`;
-    toast(`사진팩 ${n}명 등록`);
+    const ch=curStu&&curStu.hak; // 다시 읽는 동안 다른 학생을 열면 그 화면은 건드리지 않음
+    if(ch){const d=await photoGet(ch),ph=document.getElementById("stu-photo");
+      if(d&&curStu&&curStu.hak===ch){ph.style.backgroundImage="url('"+d+"')";ph.innerHTML='<div class="ph-edit">변경</div>';}}
+    prog.textContent=`${fail?"":"완료: "}사진 ${n}명 등록${skip?` · 제외 ${skip}`:""}${saveFailNote(fail)}`;
+    toast(`사진팩 ${n}명 등록${saveFailNote(fail)}`);
   }catch(err){prog.textContent="사진팩(JSON)을 읽을 수 없습니다."; toast("JSON 형식 오류");}
+  finally{photoUnlock();}
   ev.target.value="";};
-  rd.readAsText(f);}
+  try{rd.readAsText(f);}catch(e){rd.onerror();}} // 읽기를 시작하지 못해도 잠금을 푼다
 
 /* 사진명렬표 PDF 불러오기 (반·번호 → 학번, 위치 기반) */
 async function importPhotos(ev){
   const f=ev.target.files[0]; if(!f)return;
-  if(typeof pdfjsLib==="undefined"){toast("PDF 모듈 로딩 실패(인터넷 필요)");ev.target.value="";return;}
+  if(!photoLock("PDF")){ev.target.value="";return;} // 파일을 고른 바로 뒤 — 모듈 확인·학년 입력보다 먼저
+  if(typeof pdfjsLib==="undefined"){photoUnlock();toast("PDF 모듈 로딩 실패(인터넷 필요)");ev.target.value="";return;}
   if(!pdfjsLib.GlobalWorkerOptions.workerSrc)
     pdfjsLib.GlobalWorkerOptions.workerSrc="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js";
   let grade=0; const gm=f.name.match(/([1-3])\s*학년/); if(gm)grade=+gm[1];
   if(!grade){const g=prompt("이 사진명렬표의 학년을 입력하세요 (1/2/3)","1"); grade=+g;}
-  if(![1,2,3].includes(grade)){toast("학년을 확인하세요");ev.target.value="";return;}
+  if(![1,2,3].includes(grade)){photoUnlock();toast("학년을 확인하세요");ev.target.value="";return;}
   const prog=document.getElementById("photo-progress");
   prog.style.display="block"; prog.textContent="PDF 읽는 중...";
+  let applied=0,skipped=0,totalRects=0,failed=0; // 저장 실패는 등록으로 세지 않음 — 뒷쪽 오류에도 앞의 실패 수를 알리려고 try 밖에(WORKLOG-PHOTO-SAVE)
   try{
     const buf=await f.arrayBuffer();
     const pdf=await pdfjsLib.getDocument({data:new Uint8Array(buf)}).promise;
     const OPS=pdfjsLib.OPS;
     const mul=(a,b)=>[a[0]*b[0]+a[2]*b[1],a[1]*b[0]+a[3]*b[1],a[0]*b[2]+a[2]*b[3],a[1]*b[2]+a[3]*b[3],a[0]*b[4]+a[2]*b[5]+a[4],a[1]*b[4]+a[3]*b[5]+a[5]];
     const isMat=v=>Array.isArray(v)&&v.length===6;
-    let applied=0,skipped=0,totalRects=0;
     for(let p=1;p<=pdf.numPages;p++){
       const ban=p;
       const page=await pdf.getPage(p);
@@ -2569,22 +2634,30 @@ async function importPhotos(ev){
         if(cw>ch&&cw>max){th=ch*max/cw;tw=max;} else if(ch>max){tw=cw*max/ch;th=max;}
         const oc=document.createElement("canvas"); oc.width=Math.max(1,Math.round(tw)); oc.height=Math.max(1,Math.round(th));
         oc.getContext("2d").drawImage(canvas,cx,cy,cw,ch,0,0,oc.width,oc.height);
-        await photoSet(hak,oc.toDataURL("image/jpeg",0.82)); applied++;
+        if(await photoSet(hak,oc.toDataURL("image/jpeg",0.82)))applied++; else failed++;
       }
-      prog.textContent=`처리 중... ${p}/${pdf.numPages} · 사진인식 ${totalRects} · 등록 ${applied}명`;
+      prog.textContent=`처리 중... ${p}/${pdf.numPages} · 사진인식 ${totalRects} · 등록 ${applied}명${saveFailNote(failed)}`;
     }
     render();
-    if(curStu){const d=await photoGet(curStu.hak),ph=document.getElementById("stu-photo");
-      if(d){ph.style.backgroundImage="url('"+d+"')";ph.innerHTML='<div class="ph-edit">변경</div>';}}
-    if(applied===0){
+    const chk=curStu&&curStu.hak; // 다시 읽는 동안 다른 학생을 열면 그 화면은 건드리지 않음
+    if(chk){const d=await photoGet(chk),ph=document.getElementById("stu-photo");
+      if(d&&curStu&&curStu.hak===chk){ph.style.backgroundImage="url('"+d+"')";ph.innerHTML='<div class="ph-edit">변경</div>';}}
+    if(applied===0&&failed){
+      prog.innerHTML=`<b style="color:#dc2626">등록 0명</b>${saveFailNote(failed)}`;
+      toast(`등록 0명${saveFailNote(failed)}`);
+    }else if(applied===0){
       prog.innerHTML=`<b style="color:#dc2626">등록 0명</b> · 인식된 사진칸 ${totalRects}개. `+
         (totalRects===0?"이미지를 찾지 못했습니다(PDF 형식 문제).":"인식은 됐으나 명단과 학번이 맞지 않습니다(학년/반·번호 확인).");
       toast(`등록 0명 (사진인식 ${totalRects})`);
     }else{
-      prog.textContent=`완료: ${grade}학년 사진 ${applied}명 등록 (명단 외 ${skipped} · 사진인식 ${totalRects})`;
-      toast(`사진 ${applied}명 등록 (${grade}학년)`);
+      prog.textContent=`${failed?"":"완료: "}${grade}학년 사진 ${applied}명 등록 (명단 외 ${skipped} · 사진인식 ${totalRects})${saveFailNote(failed)}`;
+      toast(`사진 ${applied}명 등록 (${grade}학년)${saveFailNote(failed)}`);
     }
-  }catch(err){console.error(err);prog.textContent="PDF 처리 실패 — 파일/인터넷을 확인하세요";toast("PDF를 읽을 수 없습니다");}
+  }catch(err){console.error(err);
+    const got=(applied||failed)?` (그 전까지 등록 ${applied}명${saveFailNote(failed)})`:""; // 앞쪽에서 쓴 결과는 오류 문구와 함께
+    prog.textContent="PDF 처리 실패 — 파일/인터넷을 확인하세요"+got;
+    toast("PDF를 읽을 수 없습니다"+got);}
+  finally{photoUnlock();}
   ev.target.value="";
 }
 
