@@ -1,4 +1,4 @@
-// 사진·메모 그림 저장 시험(WORKLOG-PHOTO-SAVE) — index.html의 IndexedDB 쓰기·사진 작업 잠금과 부르는 곳(사진 찍기·사진팩·PDF·복원·명단 교체·메모)을 원문 그대로 잘라 가짜 저장소·문서로 돌린다
+// 사진·메모 그림 저장 시험(WORKLOG-PHOTO-SAVE) — index.html의 IndexedDB 쓰기·사진 작업 잠금과 부르는 곳(사진 찍기·사진팩·PDF·명단 교체·메모 — 복원은 backup-safe 시험)을 원문 그대로 잘라 가짜 저장소·문서로 돌린다
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
@@ -13,6 +13,7 @@ const cut = (from, to) => {
 const flush = async () => { for (let i = 0; i < 40; i++) await new Promise(r => setImmediate(r)); };
 const deferred = () => { let res; const p = new Promise(r => (res = r)); return { p, res }; };
 const LOCK = cut("let photoBusy=", "\n\n/* ===== 유틸 ===== */"); // 사진 작업 잠금·저장 실패 문구 도우미
+const KEYFN = cut("function memoImgKey(m)", "\nfunction newImgKey("); // 메모 그림 키 해석(원문)
 const FAIL = " — 태블릿 저장 공간을 확인하세요";
 
 // ── 가짜 IndexedDB: 쓰기마다 결과를 고른다 — ok(완료), abort(요청은 성공한 뒤 트랜잭션 중단 = 저장 공간), reqError(요청 오류 → 중단), throw(트랜잭션 만들기 예외)
@@ -31,7 +32,7 @@ function fakeIndexedDB({ openFail = false, failFirst = 0, blocked = false, block
       const req = apply => {
         const r = { onsuccess: null, onerror: null };
         pending.push(() => {
-          if (how === "reqError") { r.onerror && r.onerror({ target: r }); tx.onabort && tx.onabort(); return; }
+          if (how === "reqError" || apply.conflict) { r.onerror && r.onerror({ target: r }); tx.onabort && tx.onabort(); return; }
           if (how === "ok") apply();
           r.result = apply.read ? apply.read() : undefined;
           r.onsuccess && r.onsuccess({ target: r });
@@ -41,6 +42,7 @@ function fakeIndexedDB({ openFail = false, failFirst = 0, blocked = false, block
       };
       tx.objectStore = name => ({
         put: (v, k) => { ops.push([how, name, "put", k]); return req(() => data[name].set(k, v)); },
+        add: (v, k) => { ops.push([how, name, "add", k]); const f = () => data[name].set(k, v); f.conflict = data[name].has(k); return req(f); },
         delete: k => { ops.push([how, name, "delete", k]); return req(() => data[name].delete(k)); },
         clear: () => { ops.push([how, name, "clear"]); return req(() => data[name].clear()); },
         get: k => { const f = () => {}; f.read = () => data[name].get(k); return req(f); },
@@ -70,10 +72,10 @@ function fakeIndexedDB({ openFail = false, failFirst = 0, blocked = false, block
 }
 function idbBlock(fake) {
   const ctx = vm.createContext({ indexedDB: fake, setImmediate, toast() {} });
-  vm.runInContext(cut("let _idb=null", "/* ===== 유틸 ===== */"), ctx);
+  vm.runInContext(cut("const IDB_VER=3;", "/* ===== 유틸 ===== */"), ctx);
   return ctx;
 }
-const WRITES = ["photoSet('1101','data:image/jpeg;x')", "photoClear()", "memoImgSet('m1','data:image/jpeg;y')", "memoImgDel('m1')", "memoImgClear()"];
+const WRITES = ["photoSet('1101','data:image/jpeg;x')", "memoImgAdd('m1.a','data:image/jpeg;y')", "memoImgDel('m1')", "idbTx(['photos','memos'],tx=>{tx.objectStore('photos').clear()})"];
 
 test("쓰기 함수 — 트랜잭션 완료에서만 true, 요청이 성공해도 트랜잭션이 중단되면(저장 공간) false, 요청 오류·트랜잭션 예외도 false", async () => {
   for (const [how, want] of [["ok", true], ["abort", false], ["reqError", false], ["throw", false]]) {
@@ -88,24 +90,24 @@ test("쓰기 함수 — DB 열기 실패·막힘(다른 창의 옛 연결)에도
   }
 });
 
-test("메모 그림 확인 — 있음은 값, 없음은 null, 읽지 못함(열기 실패·막힘)은 undefined", async () => {
+test("값 하나 읽기 — 있음은 값, 없음은 null, 읽지 못함(열기 실패·막힘)은 undefined", async () => {
   const fake = fakeIndexedDB();
   const ctx = idbBlock(fake);
-  await vm.runInContext("memoImgSet('m1','data:image/jpeg;B')", ctx);
-  assert.equal(await vm.runInContext("memoImgPeek('m1')", ctx), "data:image/jpeg;B");
-  assert.equal(await vm.runInContext("memoImgPeek('m2')", ctx), null);
-  for (const opt of [{ openFail: true }, { blocked: true }]) assert.equal(await vm.runInContext("memoImgPeek('m1')", idbBlock(fakeIndexedDB(opt))), undefined);
+  await vm.runInContext("memoImgAdd('m1','data:image/jpeg;B')", ctx);
+  assert.equal(await vm.runInContext("idbGet('memos','m1')", ctx), "data:image/jpeg;B");
+  assert.equal(await vm.runInContext("idbGet('memos','m2')", ctx), null);
+  for (const opt of [{ openFail: true }, { blocked: true }]) assert.equal(await vm.runInContext("idbGet('memos','m1')", idbBlock(fakeIndexedDB(opt))), undefined);
 });
 
-test("쓰기 함수 — 저장하는 키·값·연산은 그대로(photos·memos에 put·delete·clear), 성공한 값은 읽기 함수가 읽음", async () => {
+test("쓰기 함수 — 저장하는 키·값·연산은 그대로(사진은 put, 메모 그림은 add·delete), 성공한 값은 읽기 함수가 읽음, 메모 그림은 있는 키에 쓰지 않음(덮어쓰지 않음)", async () => {
   const fake = fakeIndexedDB();
   const ctx = idbBlock(fake);
   assert.equal(await vm.runInContext("photoSet('1101','data:image/jpeg;A')", ctx), true);
-  assert.equal(await vm.runInContext("memoImgSet('m1','data:image/jpeg;B')", ctx), true);
-  assert.equal(await vm.runInContext("memoImgGet('m1')", ctx), "data:image/jpeg;B");
+  assert.equal(await vm.runInContext("memoImgAdd('m1','data:image/jpeg;B')", ctx), true);
+  assert.equal(await vm.runInContext("memoImgAdd('m1','data:image/jpeg;C')", ctx), false, "같은 키에 다시 쓰면 실패");
+  assert.equal(await vm.runInContext("memoImgGet('m1')", ctx), "data:image/jpeg;B", "옛 그림 그대로");
   assert.equal(await vm.runInContext("memoImgDel('m1')", ctx), true);
-  assert.equal(await vm.runInContext("photoClear()", ctx), true);
-  assert.deepEqual(fake.ops, [["ok", "photos", "put", "1101"], ["ok", "memos", "put", "m1"], ["ok", "memos", "delete", "m1"], ["ok", "photos", "clear"]]);
+  assert.deepEqual(fake.ops, [["ok", "photos", "put", "1101"], ["ok", "memos", "add", "m1"], ["ok", "memos", "add", "m1"], ["ok", "memos", "delete", "m1"]]);
   assert.equal(fake.data.memos.has("m1"), false);
   assert.equal(fake.opens, 1, "연결은 한 번 열어 다시 씀");
 });
@@ -153,7 +155,7 @@ test("DB 연결 — 열기 요청은 하나만: 막힌 요청이 남아 있으�
   const ctx = idbBlock(fake);
   assert.equal(await within(vm.runInContext("photoSet('1101','a')", ctx)), false);
   assert.equal(await within(vm.runInContext("photoSet('1102','b')", ctx)), false);
-  assert.equal(await within(vm.runInContext("memoImgPeek('m1')", ctx)), undefined, "읽기도 '읽지 못함'");
+  assert.equal(await within(vm.runInContext("idbGet('memos','m1')", ctx)), undefined, "읽기도 '읽지 못함'");
   assert.equal(fake.opens, 1, "막힌 요청 뒤에 새 열기 요청을 쌓지 않음");
   fake.release(); await flush();
   assert.equal(await vm.runInContext("photoSet('1103','c')", ctx), true);
@@ -177,11 +179,11 @@ function el(extra = {}) {
 function fileReaderFor(content, { fail = false, abort = false, throwSync = false } = {}) {
   return class {
     readAsText() { if (throwSync) throw new Error("NotReadableError"); setImmediate(() => (fail ? this.onerror && this.onerror() : abort ? this.onabort && this.onabort() : this.onload({ target: { result: content } }))); }
-    readAsDataURL() { setImmediate(() => this.onload({ target: { result: "data:image/png;base64,AAA" } })); }
+    readAsDataURL() { if (throwSync) throw new Error("NotReadableError"); setImmediate(() => (fail ? this.onerror && this.onerror() : this.onload({ target: { result: "data:image/png;base64,AAA" } }))); }
   };
 }
 function context(extra) {
-  const ctx = vm.createContext(extra);
+  const ctx = vm.createContext({ appReady: true, restoring: false, ...extra }); // 켤 때 정리가 끝난 창(잠금은 정리 전·복원 중에는 잡히지 않음)
   vm.runInContext(LOCK, ctx);
   return ctx;
 }
@@ -194,15 +196,17 @@ function runPack(pack, { failKeys = [], busy = "", readFail = false, readAbort =
     FileReader: fileReaderFor(typeof pack === "string" ? pack : JSON.stringify(pack), { fail: readFail, abort: readAbort, throwSync: readThrow }),
     byHak, photoSet: async k => { saved.push(k); return !failKeys.includes(k); },
     photoGet: async () => { if (photoGetWait) await photoGetWait; return "data:image/jpeg;G"; },
-    render() {}, curStu, toast: m => toasts.push(m),
+    render() {}, curStu, toast: m => toasts.push(m), imgDecodes: async v => !v.includes("QkFE"),
   });
   setBusy(ctx, busy);
+  vm.runInContext(IMGOK, ctx);
   vm.runInContext(cut("function importPhotoPack(ev){", "\n/* 사진명렬표 PDF"), ctx);
   const ev = { target: { files: [{}], value: "x" } };
   vm.runInContext("importPhotoPack", ctx)(ev);
   return { toasts, saved, prog: els["photo-progress"], els, ev, ctx, busy: () => vm.runInContext("photoBusy", ctx) };
 }
-const PACK = { "1101": "data:image/jpeg;a", "1102": "data:image/jpeg;b", "1103": "data:image/jpeg;c", "9999": "data:image/jpeg;z" };
+const PACK = { "1101": "data:image/jpeg;base64,YQ==", "1102": "data:image/jpeg;base64,Yg==", "1103": "data:image/jpeg;base64,Yw==", "9999": "data:image/jpeg;base64,eg==" };
+const IMGOK = cut("const TOKEN_RE=", "\n/* 그림이 실제로 열리는지"); // 그림 값 검사(원문)
 
 test("사진팩 — 실패 0은 지금 문구 그대로, 일부 실패는 등록에서 빼고 진행 줄·토스트 모두 건수와 할 일, 성공 0·실패 있음은 '등록 0명', 명단 불일치는 지금 문구", async () => {
   const ok = runPack(PACK); await flush();
@@ -214,7 +218,7 @@ test("사진팩 — 실패 0은 지금 문구 그대로, 일부 실패는 등록
   const none = runPack(PACK, { failKeys: ["1101", "1102", "1103"] }); await flush();
   assert.equal(none.prog.textContent, `등록 0명 · 저장 실패 3명${FAIL}`);
   assert.deepEqual(none.toasts, [`등록 0명 · 저장 실패 3명${FAIL}`]);
-  const nomatch = runPack({ "9999": "data:image/jpeg;z" }); await flush();
+  const nomatch = runPack({ "9999": "data:image/jpeg;base64,eg==" }); await flush();
   assert.equal(nomatch.prog.textContent, "명단과 맞는 사진이 없습니다.");
   assert.deepEqual(nomatch.toasts, ["등록된 사진 없음"]);
   for (const r of [ok, part, none, nomatch]) assert.deepEqual([r.busy(), r.ev.target.value], ["", ""], "끝나면 잠금을 풂");
@@ -222,7 +226,7 @@ test("사진팩 — 실패 0은 지금 문구 그대로, 일부 실패는 등록
 
 test("사진팩 — 중간 진행 줄도 저장 실패 수와 할 일을 보임(성공·실패·제외를 합쳐 40건마다)", async () => {
   const pack = {}, byHak = {}, seen = [];
-  for (let i = 0; i < 40; i++) { pack[String(1100 + i)] = "data:image/jpeg;" + i; byHak[String(1100 + i)] = {}; }
+  for (let i = 0; i < 40; i++) { pack[String(1100 + i)] = "data:image/jpeg;base64,QUFB"; byHak[String(1100 + i)] = {}; }
   const prog = { style: {}, set textContent(v) { seen.push(v); }, get textContent() { return seen.at(-1); } };
   runPack(pack, { failKeys: ["1100"], byHak, prog }); await flush();
   assert.ok(seen.includes(`등록 중... 39명 · 저장 실패 1명${FAIL}`), seen.join(" | "));
@@ -260,6 +264,13 @@ test("사진팩 — 끝난 뒤 상세 사진은 읽기 전과 같은 학생을 �
   wait.res(); await flush();
   assert.equal(moved.els["stu-photo"].style.backgroundImage, undefined);
   assert.deepEqual(moved.toasts, ["사진팩 3명 등록"]);
+});
+
+test("사진팩 — 그림 값은 복원과 같은 검사(data:image jpeg·png·webp·gif base64, 실제로 열림)만 저장, 아니면 제외로 셈 — 명단 밖·프로토타입 이름 학번도 제외", async () => {
+  const text = '{"1101":"data:image/svg+xml;base64,PHN2Zz4=","1102":"data:image/jpeg;base64,QkFE","1103":"data:image/png;base64,YQ==\\");x(","__proto__":"data:image/jpeg;base64,YQ==","1104":"data:image/gif;base64,R0lG","1105":7}';
+  const byHak = Object.assign(Object.create(null), { "1101": {}, "1102": {}, "1103": {}, "1104": {}, "1105": {} });
+  const r = runPack(text, { byHak }); await flush();
+  assert.deepEqual([r.saved, r.prog.textContent], [["1104"], "완료: 사진 1명 등록 · 제외 5"]);
 });
 
 // PDF 사진명렬표 — 쪽마다(=반) 사진 칸 셋(1101~1103, 1201~1203 …)
@@ -340,109 +351,41 @@ test("PDF 사진명렬표 — 다른 사진 작업 중이면 시작하지 않음
   assert.equal(moved.els["stu-photo"].style.backgroundImage, undefined);
 });
 
-// 백업 복원
-function runRestore({ photoFail = [], memoFail = [], photoClearOk = true, memoClearOk = true, busy = "", memos = [], memoImgs = { m1: "i1" }, text, saveSeq = [], memoSaving = false, readFail = false, readAbort = false, readThrow = false } = {}) {
-  const toasts = [], calls = [];
-  const backup = { data: { contacts: {}, memos }, photos: { "1101": "p1", "1102": "p2" }, memoImgs };
-  const ctx = context({
-    FileReader: fileReaderFor(text ?? JSON.stringify(backup), { fail: readFail, abort: readAbort, throwSync: readThrow }), confirm: () => { calls.push("confirm"); return true; },
-    migrate: d => d, save: () => { calls.push("save"); return saveSeq.length ? saveSeq.shift() : true; }, buildRoster() {}, localStorage: { setItem() {} }, ROSTER_KEY: "r", rosterMeta: null, STUDENTS: [],
-    photoClear: async () => { calls.push("photoClear"); return photoClearOk; },
-    photoSet: async k => { calls.push("photoSet " + k); return !photoFail.includes(k); },
-    memoImgClear: async () => { calls.push("memoImgClear"); return memoClearOk; },
-    memoImgSet: async k => { calls.push("memoImgSet " + k); return !memoFail.includes(k); },
-    renderTabs() {}, render() {}, renderRosterStatus() {}, closeOv() {}, openJournal() {}, openCalendar() {},
-    toast: m => toasts.push(m), DB: null, curGrade: 0, memoSaving,
-  });
-  setBusy(ctx, busy);
-  vm.runInContext(cut("function doRestore(ev){", "\n/* 방배정 명단"), ctx);
-  const ev = { target: { files: [{}], value: "x" } };
-  vm.runInContext("doRestore", ctx)(ev);
-  return { toasts, calls, ctx, ev, busy: () => vm.runInContext("photoBusy", ctx) };
-}
-
-test("백업 복원 — 모두 성공은 지금 문구, 지우기·저장이 하나라도 실패하면 '복원했지만 …' 과 건수·할 일, 실패해도 끝까지 시도하고 '복원 실패: 파일을 확인하세요'로 빠지지 않음", async () => {
-  const ok = runRestore(); await flush();
-  assert.deepEqual(ok.toasts, ["복원 완료 — 달력에서 날짜를 선택하세요"]);
-  assert.deepEqual(ok.calls, ["confirm", "save", "photoClear", "photoSet 1101", "photoSet 1102", "memoImgClear", "memoImgSet m1"]);
-  const p = runRestore({ photoFail: ["1102"] }); await flush();
-  assert.deepEqual(p.toasts, [`복원했지만 사진 1장 저장 실패${FAIL}`]);
-  const all = runRestore({ photoFail: ["1101", "1102"], memoFail: ["m1"], photoClearOk: false, memoClearOk: false }); await flush();
-  assert.deepEqual(all.toasts, [`복원했지만 옛 사진 지우기 실패·사진 2장 저장 실패·옛 메모 그림 지우기 실패·메모 그림 1장 저장 실패${FAIL}`]);
-  assert.deepEqual(all.calls, ok.calls);
-  for (const r of [ok, p, all]) assert.deepEqual([r.busy(), r.ev.target.value], ["", ""]);
-  const bad = runRestore({ text: "{없음" }); await flush();
-  assert.deepEqual([bad.toasts, bad.busy()], [["복원 실패: 파일을 확인하세요"], ""]);
-});
-
-test("백업 복원 — 그림이 저장되지 않았거나 백업에 없는 메모는 펜 표시(hasImg)를 끄고 다시 저장, 저장된 그림의 메모는 그대로", async () => {
-  const memos = [{ id: "m1", hasImg: true }, { id: "m2", hasImg: true }, { id: "m3", hasImg: false }];
-  const r = runRestore({ memos: structuredClone(memos) }); await flush();
-  assert.equal(vm.runInContext("DB.memos.map(m=>m.id+':'+m.hasImg).join(',')", r.ctx), "m1:true,m2:false,m3:false");
-  assert.equal(r.calls.filter(c => c === "save").length, 2, "펜 표시를 고친 뒤 한 번 더 저장");
-  const f = runRestore({ memos: structuredClone(memos), memoFail: ["m1"] }); await flush();
-  assert.equal(vm.runInContext("DB.memos.map(m=>m.id+':'+m.hasImg).join(',')", f.ctx), "m1:false,m2:false,m3:false");
-  const same = runRestore({ memos: [{ id: "m1", hasImg: true }] }); await flush();
-  assert.equal(same.calls.filter(c => c === "save").length, 1, "고칠 것이 없으면 다시 저장하지 않음");
-  const sf = runRestore({ memos: structuredClone(memos), saveSeq: [true, false] }); await flush();
-  assert.deepEqual(sf.toasts, [`복원했지만 메모 펜 표시 저장 실패${FAIL}`], "펜 표시를 고친 저장이 실패하면 '복원 완료'로 덮지 않음");
-});
-
-test("백업 복원 — 사진 작업 중이면 묻지도 바꾸지도 않음(두 복원이 섞이지 않음), 남의 잠금을 풀지 않음", async () => {
-  const r = runRestore({ busy: "사진팩" }); await flush();
-  assert.deepEqual([r.toasts, r.calls, r.busy(), r.ev.target.value], [["사진을 가져오는 중입니다 — 끝난 뒤 다시 해 주세요"], [], "사진팩", ""]);
-  assert.equal(vm.runInContext("DB", r.ctx), null);
-  const twice = runRestore({ busy: "복원" }); await flush();
-  assert.deepEqual([twice.toasts, twice.calls], [["복원 중입니다 — 끝난 뒤 다시 해 주세요"], []]);
-  const memo = runRestore({ memoSaving: true }); await flush();
-  assert.deepEqual([memo.toasts, memo.calls, memo.busy(), memo.ev.target.value], [["메모를 저장하는 중입니다 — 끝난 뒤 다시 해 주세요"], [], "", ""]);
-});
-
-test("백업 복원 — 파일을 고른 때부터 잠그고(읽는 사이 다른 복원·사진 작업이 끼지 않음), 읽기 실패·중단·시작 예외·확인 취소·잘못된 파일에도 잠금을 풂", async () => {
-  const r = runRestore();
-  assert.equal(r.busy(), "복원", "파일을 읽기 전부터 잠금");
-  await flush();
-  assert.equal(r.busy(), "");
-  for (const opt of [{ readFail: true }, { readAbort: true }, { readThrow: true }]) {
-    const x = runRestore(opt); await flush();
-    assert.deepEqual([x.toasts, x.calls, x.busy(), x.ev.target.value], [["복원 실패: 파일을 확인하세요"], [], "", ""], JSON.stringify(opt));
-  }
-  const wrong = runRestore({ text: JSON.stringify({ data: {} }) }); await flush();
-  assert.deepEqual([wrong.toasts, wrong.busy()], [["올바른 백업 파일이 아닙니다"], ""]);
-  const no = runRestore(); vm.runInContext("confirm=()=>false", no.ctx); await flush();
-  assert.deepEqual([no.toasts, no.calls, no.busy()], [[], [], ""]);
-});
+// 백업 복원 시험은 tests/backup-safe.test.mjs(WORKLOG-BACKUP-SAFE — 되돌리기 기록·한 트랜잭션)
 
 test("명단 교체 — 사진 작업 중이면 묻지도 바꾸지도 않음, 아니면 지금처럼", () => {
-  const run = busy => {
+  const run = (busy, state = {}) => {
     const toasts = [], calls = [];
     const els = { "roster-apply": el(), "roster-preview": el() };
     const ctx = context({
       document: { getElementById: id => els[id] }, pendingRoster: [{ hak: "1101" }], pendingMeta: {}, confirm: () => { calls.push("confirm"); return true; },
-      localStorage: { setItem: () => calls.push("setItem") }, ROSTER_KEY: "r", rosterMeta: null, buildRoster: () => calls.push("buildRoster"),
-      renderTabs() {}, render() {}, renderRosterStatus() {}, curGrade: 0, toast: m => toasts.push(m),
+      localStorage: { setItem: (k, v) => calls.push("setItem " + JSON.parse(v)._rgen) }, ROSTER_KEY: "r", rosterMeta: null, buildRoster: () => calls.push("buildRoster"), rosterGen: "g7",
+      renderTabs() {}, render() {}, renderRosterStatus() {}, curGrade: 0, toast: m => toasts.push(m), ...state,
     });
     setBusy(ctx, busy);
     vm.runInContext(cut("function applyRoster(){", "\n/* 특이사항 파일 연동"), ctx);
     vm.runInContext("applyRoster()", ctx);
-    return { toasts, calls, busy: vm.runInContext("photoBusy", ctx), gen: vm.runInContext("photoGen", ctx) };
+    return { toasts, calls, busy: vm.runInContext("photoBusy", ctx) };
   };
-  assert.deepEqual(run("PDF"), { toasts: ["사진을 가져오는 중입니다 — 끝난 뒤 다시 해 주세요"], calls: [], busy: "PDF", gen: 0 });
-  assert.deepEqual(run(""), { toasts: ["명단이 교체되었습니다"], calls: ["confirm", "setItem", "buildRoster"], busy: "", gen: 1 }, "명단 교체는 일괄 작업 차례를 올림 — 그 전에 고른 사진은 쓰지 않음");
+  assert.deepEqual(run("PDF"), { toasts: ["사진을 가져오는 중입니다 — 끝난 뒤 다시 해 주세요"], calls: [], busy: "PDF" });
+  assert.deepEqual(run(""), { toasts: ["명단이 교체되었습니다"], calls: ["confirm", "setItem g7", "buildRoster"], busy: "" }, "복원 세대(_rgen)는 이어 씀");
+  assert.deepEqual(run("", { appReady: false }), { toasts: ["관리일지를 여는 중입니다"], calls: [], busy: "" }, "켤 때 정리 전(다른 창 대기)에는 묻지도 바꾸지도 않음");
+  assert.deepEqual(run("", { restoring: true }), { toasts: ["복원 중입니다 — 끝난 뒤 다시 해 주세요"], calls: [], busy: "" }, "복원 중에도");
+  assert.deepEqual(run("백업").calls, [], "백업 사본을 만드는 중에도 바꾸지 않음");
 });
 
-// 메모 저장(새 메모·수정) — 전부 저장하거나 아무것도 바꾸지 않음
-function runMemo({ editing = false, imgOk = true, drawn = true, hadImg = false, saveOk = true, text = " 순찰 메모 ", prevImg = "data:image/jpeg;OLD", restoreOk = true, busy = "", swapDB = false } = {}) {
-  let sets = 0, ctx; const vals = [], lockSeen = [];
+// 메모 저장(새 메모·수정) — 전부 저장하거나 아무것도 바꾸지 않음, 그림은 늘 새 키에 add(덮어쓰지도 그 자리에서 지우지도 않음 — WORKLOG-BACKUP-SAFE)
+function runMemo({ editing = false, addSeq = [true], drawn = true, hadImg = false, oldImg, saveOk = true, text = " 순찰 메모 ", delOk = true, busy = "", swapDB = false } = {}) {
+  let n = 0, adds = 0, ctx; const vals = [], lockSeen = [];
   const toasts = [], calls = [], els = { "memo-text": el({ value: text }), "memo-canvas": el({ toDataURL: () => "data:image/jpeg;M" }),
     "memo-modal-title": el(), "memo-save-btn": el(), "memo-cancel-edit-btn": el() };
-  const DB = { memos: editing ? [{ id: "e1", ts: 1, text: "옛", hasImg: hadImg }] : [] };
+  const DB = { memos: editing ? [{ id: "e1", ts: 1, text: "옛", hasImg: hadImg, ...(oldImg ? { img: oldImg } : {}) }] : [] };
   ctx = context({
     document: { getElementById: id => els[id] }, DB, memoEditingId: editing ? "e1" : null, memoDrawn: drawn, memoSaving: false, memoEditTok: 0, memoDrawing: true,
-    memoImgPeek: async id => { calls.push("memoImgPeek " + id); return prevImg === "읽지 못함" ? undefined : prevImg; },
-    memoImgSet: async (id, v) => { calls.push("memoImgSet " + id); vals.push(v); if (sets === 0 && swapDB) vm.runInContext("DB={memos:[]}", ctx); const first = sets++ === 0;
-      await new Promise(r => setImmediate(r)); lockSeen.push(vm.runInContext("memoSaving", ctx)); return first ? imgOk : restoreOk; },
-    memoImgDel: async id => { calls.push("memoImgDel " + id); await new Promise(r => setImmediate(r)); lockSeen.push(vm.runInContext("memoSaving", ctx)); return restoreOk; },
+    newImgKey: id => `${id}.k${++n}`,
+    memoImgAdd: async (k, v) => { calls.push("add " + k); vals.push(v); if (adds++ === 0 && swapDB) vm.runInContext("DB={memos:[]}", ctx);
+      await new Promise(r => setImmediate(r)); lockSeen.push(vm.runInContext("memoSaving", ctx)); return addSeq.length ? addSeq.shift() : true; },
+    memoImgDel: async k => { calls.push("del " + k); await new Promise(r => setImmediate(r)); lockSeen.push(vm.runInContext("memoSaving", ctx)); return delOk; },
     save: () => { calls.push("save"); if (saveOk === "throw") throw new Error("x"); return saveOk; }, uid: () => "n1", toast: m => toasts.push(m),
     memoSetupCanvas: () => calls.push("setupCanvas"), memoTab: t => calls.push("tab " + t),
   });
@@ -451,87 +394,78 @@ function runMemo({ editing = false, imgOk = true, drawn = true, hadImg = false, 
   return { done: vm.runInContext("saveMemo", ctx)(), toasts, calls, vals, lockSeen, DB, els, ctx };
 }
 const IMG_FAIL = "그림 저장 실패 — 태블릿 저장 공간을 확인하세요(메모는 저장하지 않았습니다)";
-const memoRows = r => JSON.stringify(r.DB.memos.map(m => [m.id, m.text, m.ts === 1 ? 1 : "new", m.hasImg]));
+const memoRows = r => JSON.stringify(r.DB.memos.map(m => [m.id, m.text, m.ts === 1 ? 1 : "new", m.hasImg, m.img ?? null, "img" in m]));
 
-test("새 메모 — 성공은 지금처럼, 그림 저장 실패면 메모를 만들지 않고 글·그림 입력을 그대로, 일지 저장 실패면 메모를 빼고 먼저 저장한 그림도 지움", async () => {
+test("새 메모 — 그림은 새 키에 add하고 메모가 그 키를 가리킴, 그림 저장 실패면 새 난수 키로 한 번 더 뒤 메모를 만들지 않고 입력을 그대로, 일지 저장 실패면 메모를 빼고 방금 쓴 그 키만 지움", async () => {
   let r = runMemo(); await r.done;
-  assert.deepEqual([memoRows(r), r.toasts, r.els["memo-text"].value], ['[["n1","순찰 메모","new",true]]', ["메모 저장됨"], ""]);
-  r = runMemo({ imgOk: false }); await r.done;
-  assert.deepEqual([r.DB.memos.length, r.toasts, r.els["memo-text"].value, r.calls], [0, [IMG_FAIL], " 순찰 메모 ", ["memoImgSet n1"]]);
-  r = runMemo({ imgOk: false, text: "" }); await r.done;
-  assert.deepEqual([r.DB.memos.length, r.toasts, r.calls], [0, [IMG_FAIL], ["memoImgSet n1"]], "그림만 그린 메모도 빈 메모로 남지 않고 그림이 지워지지 않음");
+  assert.deepEqual([memoRows(r), r.toasts, r.els["memo-text"].value, r.calls], ['[["n1","순찰 메모","new",true,"n1.k1",true]]', ["메모 저장됨"], "", ["add n1.k1", "save", "setupCanvas", "tab list"]]);
+  r = runMemo({ addSeq: [false, false] }); await r.done;
+  assert.deepEqual([r.DB.memos.length, r.toasts, r.els["memo-text"].value, r.calls], [0, [IMG_FAIL], " 순찰 메모 ", ["add n1.k1", "add n1.k2"]]);
+  r = runMemo({ addSeq: [false, true] }); await r.done;
+  assert.deepEqual([memoRows(r), r.toasts], ['[["n1","순찰 메모","new",true,"n1.k2",true]]', ["메모 저장됨"]], "키가 겹쳐 실패하면 새 난수 키로 한 번 더");
+  r = runMemo({ addSeq: [false, false], text: "" }); await r.done;
+  assert.deepEqual([r.DB.memos.length, r.toasts], [0, [IMG_FAIL]], "그림만 그린 메모도 빈 메모로 남지 않음");
   r = runMemo({ drawn: false }); await r.done;
-  assert.deepEqual([memoRows(r), r.toasts], ['[["n1","순찰 메모","new",false]]', ["메모 저장됨"]]);
+  assert.deepEqual([memoRows(r), r.toasts, r.calls.includes("add n1.k1")], ['[["n1","순찰 메모","new",false,null,false]]', ["메모 저장됨"], false]);
   r = runMemo({ saveOk: false }); await r.done;
-  assert.deepEqual([r.DB.memos.length, r.toasts, r.els["memo-text"].value, r.calls], [0, [], " 순찰 메모 ", ["memoImgSet n1", "save", "memoImgDel n1"]]);
+  assert.deepEqual([r.DB.memos.length, r.toasts, r.els["memo-text"].value, r.calls], [0, [], " 순찰 메모 ", ["add n1.k1", "save", "del n1.k1"]]);
   r = runMemo({ saveOk: false, drawn: false }); await r.done;
   assert.deepEqual([r.DB.memos.length, r.calls], [0, ["save"]]);
+  r = runMemo({ saveOk: false, delOk: false }); await r.done;
+  assert.deepEqual([r.DB.memos.length, r.toasts], [0, []], "지우기도 실패하면 어느 메모도 가리키지 않는 그림 — 켤 때 청소가 지움(알림 없음)");
 });
 
-test("메모 수정 — 그림이 저장됐을 때만 hasImg를 켜고, 그림 저장 실패·일지 저장 실패면 메모를 되돌리고 수정 중 상태와 입력을 그대로", async () => {
+test("메모 수정 — 새 그림은 새 키(옛 그림은 덮지도 지우지도 않음), 그림이 저장됐을 때만 hasImg·img를 바꿈, 그림 저장 실패·일지 저장 실패면 메모(img 포함)를 되돌리고 수정 중 상태와 입력을 그대로", async () => {
   let r = runMemo({ editing: true }); await r.done;
-  assert.deepEqual([memoRows(r), r.toasts, vm.runInContext("memoEditingId", r.ctx)], ['[["e1","순찰 메모","new",true]]', ["메모 수정됨"], null]);
-  r = runMemo({ editing: true, imgOk: false }); await r.done;
-  assert.deepEqual([memoRows(r), r.toasts, vm.runInContext("memoEditingId", r.ctx), r.els["memo-text"].value], ['[["e1","옛",1,false]]', [IMG_FAIL], "e1", " 순찰 메모 "]);
-  r = runMemo({ editing: true, imgOk: false, hadImg: true }); await r.done;
-  assert.equal(memoRows(r), '[["e1","옛",1,true]]', "옛 그림은 그대로 보임(저장 실패는 옛 값을 바꾸지 않음)");
-  r = runMemo({ editing: true, drawn: false, hadImg: true }); await r.done;
-  assert.deepEqual([memoRows(r), r.toasts], ['[["e1","순찰 메모","new",true]]', ["메모 수정됨"]]);
+  assert.deepEqual([memoRows(r), r.toasts, vm.runInContext("memoEditingId", r.ctx), r.calls], ['[["e1","순찰 메모","new",true,"e1.k1",true]]', ["메모 수정됨"], null, ["add e1.k1", "save", "setupCanvas", "tab list"]]);
+  r = runMemo({ editing: true, hadImg: true, oldImg: "e1.old" }); await r.done;
+  assert.deepEqual([memoRows(r), r.calls.filter(c => c.startsWith("del"))], ['[["e1","순찰 메모","new",true,"e1.k1",true]]', []], "옛 그림(e1.old)은 그 자리에서 지우지 않음");
+  r = runMemo({ editing: true, hadImg: true }); await r.done;
+  assert.deepEqual([memoRows(r), r.calls.filter(c => c.startsWith("del"))], ['[["e1","순찰 메모","new",true,"e1.k1",true]]', []], "예전 메모(그림 키 = 메모 ID)도 같은 키에 덮지 않음");
+  r = runMemo({ editing: true, addSeq: [false, false] }); await r.done;
+  assert.deepEqual([memoRows(r), r.toasts, vm.runInContext("memoEditingId", r.ctx), r.els["memo-text"].value], ['[["e1","옛",1,false,null,false]]', [IMG_FAIL], "e1", " 순찰 메모 "]);
+  r = runMemo({ editing: true, addSeq: [false, false], hadImg: true, oldImg: "e1.old" }); await r.done;
+  assert.equal(memoRows(r), '[["e1","옛",1,true,"e1.old",true]]', "옛 그림은 그대로 보임");
+  r = runMemo({ editing: true, drawn: false, hadImg: true, oldImg: "e1.old" }); await r.done;
+  assert.deepEqual([memoRows(r), r.toasts, r.calls], ['[["e1","순찰 메모","new",true,"e1.old",true]]', ["메모 수정됨"], ["save", "setupCanvas", "tab list"]], "그리지 않았으면 그림은 건드리지 않음");
+  r = runMemo({ editing: true, saveOk: false, hadImg: true, oldImg: "e1.old" }); await r.done;
+  assert.deepEqual([memoRows(r), r.toasts, vm.runInContext("memoEditingId", r.ctx), r.els["memo-text"].value, r.calls], ['[["e1","옛",1,true,"e1.old",true]]', [], "e1", " 순찰 메모 ", ["add e1.k1", "save", "del e1.k1"]]);
   r = runMemo({ editing: true, saveOk: false }); await r.done;
-  assert.deepEqual([memoRows(r), r.toasts, vm.runInContext("memoEditingId", r.ctx), r.els["memo-text"].value], ['[["e1","옛",1,false]]', [], "e1", " 순찰 메모 "]);
-});
-
-test("메모 수정 — 일지 저장이 실패하면 그림도 전 상태로(옛 그림은 다시 쓰고 없던 그림은 지움), 되돌리기도 실패하면 알림, 그리지 않았으면 그림은 건드리지 않음", async () => {
-  let r = runMemo({ editing: true, hadImg: true, saveOk: false }); await r.done;
-  assert.deepEqual([r.calls, r.vals, memoRows(r), r.toasts], [["memoImgPeek e1", "memoImgSet e1", "save", "memoImgSet e1"], ["data:image/jpeg;M", "data:image/jpeg;OLD"], '[["e1","옛",1,true]]', []]);
-  r = runMemo({ editing: true, hadImg: false, saveOk: false }); await r.done;
-  assert.deepEqual([r.calls, memoRows(r)], [["memoImgSet e1", "save", "memoImgDel e1"], '[["e1","옛",1,false]]']);
-  r = runMemo({ editing: true, hadImg: true, saveOk: false, prevImg: "읽지 못함" }); await r.done;
-  assert.deepEqual([r.calls, memoRows(r), r.toasts, r.els["memo-text"].value], [["memoImgPeek e1"], '[["e1","옛",1,true]]', ["옛 그림을 읽지 못해 저장하지 않았습니다 — 잠시 뒤 다시 해 주세요"], " 순찰 메모 "], "옛 그림을 읽지 못하면 덮어쓰지 않음(없음과 구분)");
-  r = runMemo({ editing: true, hadImg: true, saveOk: false, prevImg: null }); await r.done;
-  assert.deepEqual(r.calls, ["memoImgPeek e1", "memoImgSet e1", "save", "memoImgDel e1"], "옛 그림이 이미 없었으면 새 그림을 지움");
-  for (const hadImg of [true, false]) {
-    r = runMemo({ editing: true, hadImg, saveOk: false, restoreOk: false }); await r.done;
-    assert.deepEqual(r.toasts, ["저장 공간 부족 — 그림을 되돌리지 못했습니다. 백업 후 정리하세요"]);
-  }
+  assert.equal(memoRows(r), '[["e1","옛",1,false,null,false]]', "img가 없던 메모는 img 칸도 없앰");
   r = runMemo({ editing: true, hadImg: true, drawn: false, saveOk: false }); await r.done;
   assert.deepEqual(r.calls, ["save"]);
-  r = runMemo({ editing: true, hadImg: true }); await r.done;
-  assert.deepEqual([r.calls, r.toasts], [["memoImgPeek e1", "memoImgSet e1", "save", "setupCanvas", "tab list"], ["메모 수정됨"]], "성공이면 되돌리지 않음");
 });
 
-test("메모 저장 — 일지 저장 실패 뒤 그림 지우기·되돌리기가 끝날 때까지 잠금을 쥐고, 지우기도 실패하면 알림, 그림을 쓰는 사이 일지가 바뀌면(복원) 저장하지 않고 그림을 되돌림", async () => {
+test("메모 저장 — 일지 저장 실패 뒤 새 그림 지우기가 끝날 때까지 잠금을 쥠, 그림을 쓰는 사이 일지가 바뀌면(복원) 저장하지 않고 방금 쓴 그림만 지움", async () => {
   let r = runMemo({ saveOk: false }); await r.done;
   assert.deepEqual([r.lockSeen, vm.runInContext("memoSaving", r.ctx)], [[true, true], false]);
-  r = runMemo({ saveOk: false, restoreOk: false }); await r.done;
-  assert.deepEqual([r.DB.memos.length, r.toasts], [0, ["저장 공간 부족 — 그림을 되돌리지 못했습니다. 백업 후 정리하세요"]]);
   r = runMemo({ swapDB: true }); await r.done;
-  assert.deepEqual([vm.runInContext("DB.memos.length", r.ctx), r.calls, r.toasts], [0, ["memoImgSet n1", "memoImgDel n1"], ["그 사이 일지가 바뀌어 메모를 저장하지 않았습니다"]]);
-  r = runMemo({ editing: true, hadImg: true, swapDB: true }); await r.done;
-  assert.deepEqual([memoRows(r), r.calls, r.vals, r.toasts], ['[["e1","옛",1,true]]', ["memoImgPeek e1", "memoImgSet e1", "memoImgSet e1"], ["data:image/jpeg;M", "data:image/jpeg;OLD"], ["그 사이 일지가 바뀌어 메모를 저장하지 않았습니다"]]);
+  assert.deepEqual([vm.runInContext("DB.memos.length", r.ctx), r.calls, r.toasts], [0, ["add n1.k1", "del n1.k1"], ["그 사이 일지가 바뀌어 메모를 저장하지 않았습니다"]]);
+  r = runMemo({ editing: true, hadImg: true, oldImg: "e1.old", swapDB: true }); await r.done;
+  assert.deepEqual([memoRows(r), r.calls, r.toasts], ['[["e1","옛",1,true,"e1.old",true]]', ["add e1.k1", "del e1.k1"], ["그 사이 일지가 바뀌어 메모를 저장하지 않았습니다"]]);
   r = runMemo(); await r.done;
   assert.equal(vm.runInContext("memoDrawing", r.ctx), false, "저장을 누르면 펜을 내린 채라도 획을 끊음");
   assert.equal(vm.runInContext("memoEditTok", r.ctx), 1, "저장하고 캔버스를 비우면 예약된 수정 불러오기를 버림");
   r = runMemo({ editing: true }); await r.done;
   assert.equal(vm.runInContext("memoEditTok", r.ctx), 1);
-  r = runMemo({ editing: true, hadImg: true, saveOk: false }); await r.done;
-  assert.deepEqual(r.lockSeen, [true, true], "옛 그림을 다시 쓰는 것도 잠금 안에서");
 });
 
-test("메모 저장 — 복원 중이면 저장하지 않고 입력을 그대로(사진팩·PDF 중에는 저장), 저장 중에 다시 누르면 한 번만 저장, 끝나면(실패·예외도) 잠금을 풂", async () => {
-  let r = runMemo({ busy: "복원" }); await r.done;
-  assert.deepEqual([r.DB.memos.length, r.calls, r.toasts, r.els["memo-text"].value], [0, [], ["복원 중입니다 — 끝난 뒤 다시 해 주세요"], " 순찰 메모 "]);
-  r = runMemo({ busy: "사진팩" }); await r.done;
+test("메모 저장 — 복원·백업 중이면 저장하지 않고 입력을 그대로(사진팩·PDF 중에는 저장), 저장 중에 다시 누르면 한 번만 저장, 끝나면(실패·예외도) 잠금을 풂", async () => {
+  for (const [busy, msg] of [["복원", "복원 중입니다 — 끝난 뒤 다시 해 주세요"], ["백업", "백업을 만드는 중입니다 — 끝난 뒤 다시 해 주세요"]]) {
+    const r = runMemo({ busy }); await r.done;
+    assert.deepEqual([r.DB.memos.length, r.calls, r.toasts, r.els["memo-text"].value], [0, [], [msg], " 순찰 메모 "]);
+  }
+  let r = runMemo({ busy: "사진팩" }); await r.done;
   assert.deepEqual([r.DB.memos.length, r.toasts], [1, ["메모 저장됨"]]);
   r = runMemo();
   const again = vm.runInContext("saveMemo", r.ctx)();
   await r.done; await again;
-  assert.deepEqual([r.DB.memos.length, r.calls.filter(c => c.startsWith("memoImgSet")).length, r.toasts, vm.runInContext("memoSaving", r.ctx)], [1, 1, ["메모 저장됨"], false]);
+  assert.deepEqual([r.DB.memos.length, r.calls.filter(c => c.startsWith("add")).length, r.toasts, vm.runInContext("memoSaving", r.ctx)], [1, 1, ["메모 저장됨"], false]);
   r = runMemo({ drawn: false });
   const again2 = vm.runInContext("saveMemo", r.ctx)();
   await r.done; await again2;
   assert.equal(r.DB.memos.length, 1, "그림 없는 메모도 두 번 생기지 않음");
-  r = runMemo({ imgOk: false }); await r.done;
+  r = runMemo({ addSeq: [false, false] }); await r.done;
   assert.equal(vm.runInContext("memoSaving", r.ctx), false);
   r = runMemo({ saveOk: "throw" }); await r.done.catch(() => {});
   assert.equal(vm.runInContext("memoSaving", r.ctx), false, "예외에도 잠금을 풂");
@@ -594,7 +528,7 @@ test("메모 작성 탭 — 저장 중에는 작성 탭이 캔버스를 다시 �
 });
 
 // 메모 수정 화면 — 옛 그림을 불러오는 동안 그리기를 받지 않고, 캔버스를 다시 준비하면 늦게 온 그림은 버림
-function runEdit({ data = "data:image/jpeg;OLD", hasImg = true, holdFrame = false } = {}) {
+function runEdit({ data = "data:image/jpeg;OLD", hasImg = true, holdFrame = false, img } = {}) {
   const draws = [], strokes = [], frames = [], gets = [], wait = deferred(), imgWait = deferred();
   const ctx2d = { setTransform() {}, fillRect() {}, drawImage: (...a) => draws.push(a), beginPath() {}, moveTo() {}, lineTo() {}, stroke: () => strokes.push(1) };
   const cv = el({ clientWidth: 340, getContext: () => ctx2d, getBoundingClientRect: () => ({ left: 0, top: 0 }), setPointerCapture() {} });
@@ -603,11 +537,11 @@ function runEdit({ data = "data:image/jpeg;OLD", hasImg = true, holdFrame = fals
   class Img { set src(v) { (holdImg ? imgWait.p : Promise.resolve()).then(() => setImmediate(() => this.onload && this.onload())); } }
   const ctx = vm.createContext({
     document: { getElementById: id => els[id] }, window: { devicePixelRatio: 1 }, Image: Img,
-    DB: { memos: [{ id: "e1", text: "옛", hasImg }] }, closeOv() {}, showOv() {}, memoTab() {}, renderMemoList() {},
-    requestAnimationFrame: f => (holdFrame ? frames.push(f) : f()), memoImgGet: async () => { gets.push(1); await wait.p; return data; },
+    DB: { memos: [{ id: "e1", text: "옛", hasImg, ...(img ? { img } : {}) }] }, closeOv() {}, showOv() {}, memoTab() {}, renderMemoList() {},
+    requestAnimationFrame: f => (holdFrame ? frames.push(f) : f()), memoImgGet: async k => { gets.push(k); await wait.p; return data; },
   });
   vm.runInContext([cut("let memoCtx=null", "\nfunction memoTab("), cut("function memoSetupCanvas(", "\nfunction memoPen("), cut("function memoClear(){", "\nasync function saveMemo(){"),
-    cut("function cancelMemoEdit(){", "\nasync function startEditMemo("), cut("async function startEditMemo(){", "\nfunction memoStamp(")].join("\n"), ctx);
+    cut("function cancelMemoEdit(){", "\nasync function startEditMemo("), cut("async function startEditMemo(){", "\nfunction memoStamp("), KEYFN].join("\n"), ctx);
   vm.runInContext("curMemoId='e1'; startEditMemo()", ctx);
   const down = () => cv.onpointerdown && cv.onpointerdown({ preventDefault() {}, pointerId: 1, clientX: 5, clientY: 5 });
   const move = () => cv.onpointermove && cv.onpointermove({ preventDefault() {}, clientX: 9, clientY: 9 });
@@ -655,7 +589,10 @@ test("메모 수정 — 수정을 연 뒤 다음 프레임 전에 지우기·취
   assert.equal(s.gets.length, 0);
   const ok = runEdit({ holdFrame: true });
   ok.frames.splice(0).forEach(f => f()); ok.wait.res(); await flush();
-  assert.deepEqual([ok.gets.length, ok.draws.length], [1, 1], "아무 일 없으면 지금처럼 불러옴");
+  assert.deepEqual([ok.gets, ok.draws.length], [["e1"], 1], "아무 일 없으면 지금처럼 불러옴(예전 메모는 메모 ID 키)");
+  const k = runEdit({ holdFrame: true, img: "e1.k9" });
+  k.frames.splice(0).forEach(f => f()); k.wait.res(); await flush();
+  assert.deepEqual(k.gets, ["e1.k9"], "새 그림 키(img)가 있으면 그 키로 불러옴");
 });
 
 test("메모 수정 — 불러오는 중에 캔버스를 다시 준비하면(지우기·취소·다른 메모) 늦게 온 옛 그림은 그리지 않음, 그림이 없으면 바로 그리기를 받음", async () => {
@@ -679,20 +616,22 @@ test("메모 수정 — 불러오는 중에 캔버스를 다시 준비하면(지
 });
 
 // 사진 찍기·고르기
-function runPhoto(ok, { switchTo = null, busy = "", busyMid = "", genMid = false } = {}) {
-  const toasts = [], saved = [], clicks = [], reads = [], els = { "stu-photo": el(), "pho-1101": el(), "photo-input": el({ click: () => clicks.push("click") }) };
-  const Reader = fileReaderFor("");
+function runPhoto(ok, { switchTo = null, busy = "", midLock = "", readFail = false, readThrow = false, imgFail = false, drawFail = false } = {}) {
+  const toasts = [], saved = [], clicks = [], reads = [], mid = [], els = { "stu-photo": el(), "pho-1101": el(), "photo-input": el({ click: () => clicks.push("click") }) };
+  const Reader = fileReaderFor("", { fail: readFail, throwSync: readThrow });
   let ctx;
-  class Img { set src(v) { this.width = 600; this.height = 800; setImmediate(() => { if (switchTo) vm.runInContext(`curStu={hak:${JSON.stringify(switchTo)}}`, ctx); if (busyMid) vm.runInContext(`photoBusy=${JSON.stringify(busyMid)}`, ctx); if (genMid) vm.runInContext("photoGen++", ctx); this.onload(); }); } }
+  class Img { set src(v) { this.width = 600; this.height = 800; setImmediate(() => { if (switchTo) vm.runInContext(`curStu={hak:${JSON.stringify(switchTo)}}`, ctx);
+    if (midLock) mid.push([vm.runInContext("photoBusy", ctx), vm.runInContext(`photoLock(${JSON.stringify(midLock)})`, ctx)]); // 읽고 줄이는 사이 다른 작업이 잠금을 잡으려 함
+    if (imgFail) return this.onerror(); this.onload(); }); } }
   ctx = context({
-    document: { getElementById: id => els[id] || null, createElement: () => ({ getContext: () => ({ drawImage() {} }), toDataURL: () => "data:image/jpeg;S" }) },
+    document: { getElementById: id => els[id] || null, createElement: () => ({ getContext: () => { if (drawFail) throw new Error("canvas"); return { drawImage() {} }; }, toDataURL: () => "data:image/jpeg;S" }) },
     FileReader: class extends Reader { constructor() { super(); reads.push("read"); } }, Image: Img, curStu: { hak: "1101" }, photoSet: async k => { saved.push(k + ":" + vm.runInContext("photoBusy", ctx)); return ok; }, toast: m => toasts.push(m),
   });
   setBusy(ctx, busy);
   vm.runInContext(cut("function pickPhoto(){", "\nfunction catOptionsHTML("), ctx);
   const ev = { target: { files: [{}], value: "x" } };
   vm.runInContext("onPhoto", ctx)(ev);
-  return { toasts, els, saved, clicks, reads, ev, ctx };
+  return { toasts, els, saved, clicks, reads, mid, ev, ctx };
 }
 
 test("사진 찍기 — 저장이 실패하면 화면 사진을 바꾸지 않고 할 일을 알림, 성공은 지금처럼 바꾸고 '사진 저장됨'", async () => {
@@ -714,20 +653,29 @@ test("사진 찍기 — 처리 중에 다른 학생을 열어도 고른 때의 �
   assert.deepEqual(r.toasts, ["사진 저장됨"]);
 });
 
-test("사진 찍기 — 사진팩·PDF·복원 중이면 카메라를 열지 않고, 고른 뒤에도 쓰지 않으며, 처리하는 사이 작업이 시작돼도 쓰지 않음", async () => {
+test("사진 찍기 — 사진팩·PDF·복원 중이면 카메라를 열지 않고 고른 사진도 읽지 않음, 고른 때부터 '사진' 잠금이라 읽고 줄이는 사이 백업·사진팩이 끼지 못하고 사진은 저장됨", async () => {
   for (const [busy, msg] of [["복원", "복원 중입니다 — 끝난 뒤 다시 해 주세요"], ["PDF", "사진을 가져오는 중입니다 — 끝난 뒤 다시 해 주세요"]]) {
     const r = runPhoto(true, { busy }); await flush();
     assert.deepEqual([r.saved, r.reads, r.toasts, r.ev.target.value, r.els["stu-photo"].style.backgroundImage], [[], [], [msg], "", undefined], "고른 사진을 읽지도 않음");
     vm.runInContext("pickPhoto()", r.ctx);
     assert.deepEqual([r.clicks, r.toasts.length], [[], 2]);
   }
-  const mid = runPhoto(true, { busyMid: "사진팩" }); await flush();
-  assert.deepEqual([mid.saved, mid.toasts, mid.els["stu-photo"].style.backgroundImage], [[], ["사진을 가져오는 중입니다 — 끝난 뒤 다시 해 주세요"], undefined]);
-  const gen = runPhoto(true, { genMid: true }); await flush();
-  assert.deepEqual([gen.saved, gen.toasts, gen.els["pho-1101"].style.backgroundImage], [[], ["그 사이 명단·사진을 바꿔 저장하지 않았습니다 — 다시 찍어 주세요"], undefined], "고른 뒤 복원·명단 교체·가져오기가 있었으면 쓰지 않음");
+  for (const lock of ["사진팩", "백업"]) {
+    const m = runPhoto(true, { midLock: lock }); await flush();
+    assert.deepEqual([m.mid, m.saved, m.toasts.at(-1), vm.runInContext("photoBusy", m.ctx)], [[["사진", false]], ["1101:사진"], "사진 저장됨", ""], lock + " — 고른 때부터 잠금을 쥐어 먼저 시작한 사진이 취소되지 않음");
+  }
+  const early = context({ appReady: false, toast() {} });
+  assert.equal(vm.runInContext("photoLock('사진')", early), false, "켤 때 정리 전에는 잠그지 않음");
   const free = runPhoto(true); await flush();
   vm.runInContext("pickPhoto()", free.ctx);
-  assert.deepEqual([free.clicks, vm.runInContext("photoGen", free.ctx)], [["click"], 0], "사진 한 장 저장은 일괄 작업 차례를 올리지 않음");
+  assert.deepEqual(free.clicks, ["click"]);
+});
+
+test("사진 찍기 — 파일을 못 읽음·그림을 못 엶·줄이기 실패·읽기 시작 예외면 저장하지 않고 알리며 잠금을 풂", async () => {
+  for (const [opt, msg] of [[{ readFail: true }, "사진을 읽지 못했습니다"], [{ readThrow: true }, "사진을 읽지 못했습니다"], [{ imgFail: true }, "사진을 열 수 없습니다"], [{ drawFail: true }, "사진을 처리하지 못했습니다"]]) {
+    const r = runPhoto(true, opt); await flush();
+    assert.deepEqual([r.saved, r.toasts, vm.runInContext("photoBusy", r.ctx), r.ev.target.value], [[], [msg], "", ""], JSON.stringify(opt));
+  }
 });
 
 test("머리 아이콘 — 아이콘 링크는 모두 저장소에 있는 파일을 가리킴(매니페스트 아이콘과 같은 파일)", () => {

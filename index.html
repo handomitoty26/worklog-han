@@ -387,6 +387,11 @@
     color:#fff;padding:12px 20px;border-radius:30px;font-weight:700;font-size:15px;opacity:0;pointer-events:none;
     transition:.25s;z-index:200;box-shadow:0 6px 20px rgba(0,0,0,.3);max-width:90vw;text-align:center;}
   #toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
+  /* 안내 화면 — 여는 중·다른 창·켤 때 정리 실패·복원 중(WORKLOG-BACKUP-SAFE), 알림(200)보다 아래 */
+  #app-gate{position:fixed;inset:0;z-index:190;background:#f1f5f9;display:none;align-items:center;justify-content:center;padding:24px;}
+  #app-gate.show{display:flex;}
+  #app-gate .ag-box{max-width:440px;text-align:center;font-size:17px;font-weight:700;line-height:1.6;color:#1f2d3d;white-space:pre-line;}
+  #app-gate .btn{margin-top:18px;width:100%;flex:none;}
 </style>
 
     <script>
@@ -962,6 +967,7 @@
 </div>
 
 <div id="toast"></div>
+<div id="app-gate" class="show"><div class="ag-box"><div id="ag-msg">관리일지를 여는 중…</div><button id="ag-btn" class="btn btn-p" style="display:none"></button></div></div>
 
 <script src="handover-7.js"></script>
 <script>
@@ -1040,24 +1046,31 @@ const MONTH_EN=["","JANUARY","FEBRUARY","MARCH","APRIL","MAY","JUNE","JULY","AUG
 const ROSTER_KEY="dormJournalRoster_v1";
 const DATA_KEY="dormJournalData_v1";
 
-let STUDENTS=[], byHak={}, byName={}, FLOORS=[], ROOMS={}, rosterMeta={source:"기본 내장 명단", count:0, when:""};
-function buildRoster(arr){
-  STUDENTS=arr.slice(); byHak={}; byName={}; ROOMS={};
-  STUDENTS.forEach(s=>{byHak[s.hak]=s; (byName[s.name]=byName[s.name]||[]).push(s);});
-  STUDENTS.sort((a,b)=>String(a.hak).localeCompare(String(b.hak),undefined,{numeric:true}));
+let STUDENTS=[], byHak=Object.create(null), byName=Object.create(null), FLOORS=[], ROOMS=Object.create(null), rosterMeta={source:"기본 내장 명단", count:0, when:""};
+let rosterGen=""; // 명단 키의 복원 세대(_rgen) — 명단을 바꿔 써도 이어 씀(켤 때 정리가 복원 기록과 맞춰 봄)
+/* 명단 색인 — 프로토타입 없는 객체라 "__proto__" 같은 학번·이름·호실이 끼지 않음. 복원 검사도 확정 전에 이 함수로 만들어 봄 */
+function rosterIndex(arr){
+  const S=arr.slice(), H=Object.create(null), N=Object.create(null), R=Object.create(null);
+  S.forEach(s=>{H[s.hak]=s; (N[s.name]=N[s.name]||[]).push(s);});
+  S.sort((a,b)=>String(a.hak).localeCompare(String(b.hak),undefined,{numeric:true}));
   // 호실/층 인덱스
   const flSet=new Set();
-  STUDENTS.forEach(s=>{const room=String(s.room||"").trim();
-    const r=room||"미배정"; (ROOMS[r]=ROOMS[r]||[]).push(s);
+  S.forEach(s=>{const room=String(s.room||"").trim();
+    const r=room||"미배정"; (R[r]=R[r]||[]).push(s);
     flSet.add(room?room[0]:"기타");});
-  Object.keys(ROOMS).forEach(r=>ROOMS[r].sort((a,b)=>String(a.hak).localeCompare(String(b.hak),undefined,{numeric:true})));
-  FLOORS=[...flSet].sort((a,b)=>{const na=+a,nb=+b; if(isNaN(na))return 1; if(isNaN(nb))return -1; return na-nb;});
+  Object.keys(R).forEach(r=>R[r].sort((a,b)=>String(a.hak).localeCompare(String(b.hak),undefined,{numeric:true})));
+  const F=[...flSet].sort((a,b)=>{const na=+a,nb=+b; if(isNaN(na))return 1; if(isNaN(nb))return -1; return na-nb;});
+  return {S,H,N,R,F};
 }
+function buildRoster(arr){const x=rosterIndex(arr); STUDENTS=x.S; byHak=x.H; byName=x.N; ROOMS=x.R; FLOORS=x.F;}
 function roomFloor(r){return r==="미배정"?"기타":(String(r)[0]||"기타");}
 function roomsOnFloor(fl){return Object.keys(ROOMS).filter(r=>roomFloor(r)===fl)
   .sort((a,b)=>String(a).localeCompare(String(b),undefined,{numeric:true}));}
 function loadRoster(){
-  try{const d=JSON.parse(localStorage.getItem(ROSTER_KEY));
+  const s=localStorage.getItem(ROSTER_KEY); // 읽기 예외는 위로(loadData와 같음)
+  rosterGen="";
+  try{const d=JSON.parse(s);
+    if(d&&typeof d._rgen==="string")rosterGen=d._rgen;
     if(d&&d.students&&d.students.length){rosterMeta=d.meta||rosterMeta; buildRoster(d.students); return;}
   }catch(e){}
   const base=DEFAULT_ROSTER_RAW.map(r=>({hak:r[0],name:r[1],grade:+String(r[0])[0]||1,room:r[2]}));
@@ -1065,11 +1078,15 @@ function loadRoster(){
   buildRoster(base);
 }
 
-let DB=loadData();
-function loadData(){
-  try{const d=JSON.parse(localStorage.getItem(DATA_KEY)); if(d&&d.contacts) return migrate(d);}catch(e){}
+let DB=emptyData(); // 처음 읽기는 켤 때 정리(boot) 뒤 — 다른 창이 쥔 동안·끊긴 복원을 맞추기 전에는 일지 키를 읽지 않음(WORKLOG-BACKUP-SAFE)
+function emptyData(){
   return {title:"기숙사 관리일지", contacts:{}, demerits:[], counsels:[], journal:[],
           cats:JSON.parse(JSON.stringify(DEFAULT_CATS)), settings:{supervisor:""}, homeleave:null, acad:{}, memos:[], todos:{}, _catFix2:true};
+}
+function loadData(){
+  const s=localStorage.getItem(DATA_KEY); // 읽기 예외는 위로 — 빈 일지로 시작해 다음 저장이 실제 일지를 덮지 않게(켤 때 [다시 시도])
+  try{const d=JSON.parse(s); if(d&&d.contacts) return migrate(d);}catch(e){}
+  return emptyData();
 }
 function migrate(d){
   d.contacts=d.contacts||{}; d.demerits=d.demerits||[]; d.counsels=d.counsels||[];
@@ -1092,22 +1109,28 @@ function migrate(d){
   }
   return d;
 }
-function save(){ try{localStorage.setItem(DATA_KEY,JSON.stringify(DB));return true;}catch(e){
+let appReady=false, restoring=false; // 켤 때 정리가 끝나기 전·복원을 확정하는 동안은 일지를 쓰지 않음(WORKLOG-BACKUP-SAFE)
+function save(){ if(!appReady||restoring){toast(restoring?"복원 중입니다 — 끝난 뒤 다시 해 주세요":"관리일지를 여는 중입니다");return false;}
+  try{localStorage.setItem(DATA_KEY,JSON.stringify(DB));return true;}catch(e){
   // 공간이 모자라면 업무 공유가 받아 둔 목록(다시 받을 수 있음)을 비우고 한 번 더 — 일지 저장이 먼저
   try{if(window.Handover&&Handover.version===2&&typeof Handover.freeSpace==="function"&&Handover.freeSpace()){localStorage.setItem(DATA_KEY,JSON.stringify(DB));return true;}}catch(e2){}
   toast("저장 공간 부족 — 백업 후 정리하세요");return false;} }
+/* 파일 가져오기(연락처·특이사항·귀가) — 파일을 고른 때의 일지(db0)가 그대로이고 복원 중이 아닐 때만 적용. 읽는 사이 복원이 끼면 버림(WORKLOG-BACKUP-SAFE) */
+function importOk(db0,ev){if(appReady&&!restoring&&DB===db0)return true;
+  toast(restoring?"복원 중이라 가져오지 않았습니다 — 끝난 뒤 다시 해 주세요":"그 사이 일지가 바뀌어 가져오지 않았습니다 — 다시 해 주세요"); ev.target.value=""; return false;}
 
 /* ===== 사진 IndexedDB ===== */
+// 판 3 — 사진(photos)·메모 그림(memos)에 복원 기록 저장소(meta)를 더함. 판 2로 여는 옛 판(v13)은 열지 못해 사진·그림을 쓰지 않는다(WORKLOG-BACKUP-SAFE 결정 8)
+const IDB_VER=3;
 let _idb=null, _idbReq=null; // _idbReq — 끝나지 않은 열기 요청 하나: 뒤 요청은 앞 요청 뒤에 줄을 서므로(대기열) 겹쳐 열지 않고 연결도 하나만 생긴다
 function idb(){
   if(_idb)return Promise.resolve(_idb);
   if(_idbReq)return _idbReq.p; // 열고 있으면 같은 요청을 기다리고, 막혀서 이미 실패한 요청이 남아 있으면 줄 서지 않고 그 실패를 바로 돌려줌
   const q={}; _idbReq=q;
   q.p=new Promise((res,rej)=>{try{
-  const r=indexedDB.open("dormPhotos",2);
+  const r=indexedDB.open("dormPhotos",IDB_VER);
   r.onupgradeneeded=e=>{const db=e.target.result;
-    if(!db.objectStoreNames.contains("photos"))db.createObjectStore("photos");
-    if(!db.objectStoreNames.contains("memos"))db.createObjectStore("memos");};
+    ["photos","memos","meta"].forEach(n=>{if(!db.objectStoreNames.contains(n))db.createObjectStore(n);});};
   r.onsuccess=e=>{const db=e.target.result; if(_idbReq===q)_idbReq=null;
     db.onversionchange=()=>{db.close();if(_idb===db)_idb=null;}; // 다른 판이 DB 버전을 올리면 이 연결을 닫고 다음에 다시 연다
     db.onclose=()=>{if(_idb===db)_idb=null;}; // 브라우저가 연결을 끊으면(저장 공간 정리 등) 다음 쓰기·읽기는 새로 연다
@@ -1117,36 +1140,57 @@ function idb(){
   }catch(e){if(_idbReq===q)_idbReq=null; rej(e);}});
   return q.p;}
 /* 쓰기 — 트랜잭션이 끝나야(complete) 저장된 것: 저장 공간 오류는 요청이 성공한 뒤 트랜잭션 중단(abort)으로 온다.
-   중단·DB 열기 실패·예외는 false — 거부하지 않아 부르는 곳이 엉뚱한 오류 문구로 빠지지 않음(WORKLOG-PHOTO-SAVE) */
+   중단·DB 열기 실패·예외는 false — 거부하지 않아 부르는 곳이 엉뚱한 오류 문구로 빠지지 않음(WORKLOG-PHOTO-SAVE).
+   strict — 디스크에 남은 뒤 완료: 새 그림 키를 일지에 적기 전에 그림이 확정되게(WORKLOG-BACKUP-SAFE) */
+let idbErr=""; // 마지막 쓰기 실패 원인(오류 이름) — 저장 공간인지 다른 오류인지 안내를 가름
+const idbFailed=(tx,e)=>{idbErr=(e&&e.name)||(tx&&tx.error&&tx.error.name)||"AbortError";};
 async function idbWrite(store,op){try{const db=await idb();return await new Promise((res)=>{
-  const tx=db.transaction(store,"readwrite"); tx.oncomplete=()=>res(true); tx.onabort=()=>res(false); op(tx.objectStore(store));});}
-  catch(e){if(e&&e.name==="InvalidStateError")_idb=null; return false;}} // 닫힌 연결이면 붙잡아 둔 것을 버려 다음 쓰기는 새로 연다
-async function memoImgGet(id){try{const db=await idb();return await new Promise((res)=>{
-  const t=db.transaction("memos","readonly").objectStore("memos").get(id);
-  t.onsuccess=()=>res(t.result||null);t.onerror=()=>res(null);});}catch(e){return null;}}
-/* 메모 그림 확인 — 읽지 못함(undefined)과 없음(null)을 가른다: 수정 저장이 옛 그림을 덮기 전에 씀(WORKLOG-PHOTO-SAVE) */
-async function memoImgPeek(id){try{const db=await idb();return await new Promise((res)=>{
-  const t=db.transaction("memos","readonly").objectStore("memos").get(id);
+  const tx=db.transaction(store,"readwrite",{durability:"strict"}); tx.oncomplete=()=>res(true); tx.onabort=()=>{idbFailed(tx);res(false);}; op(tx.objectStore(store));});}
+  catch(e){idbFailed(null,e); if(e&&e.name==="InvalidStateError")_idb=null; return false;}} // 닫힌 연결이면 붙잡아 둔 것을 버려 다음 쓰기는 새로 연다
+/* 여러 저장소를 한 트랜잭션으로(strict — 디스크에 남은 뒤 완료) — 완료에서만 true, 중간 예외면 트랜잭션을 중단해 하나도 남기지 않음(WORKLOG-BACKUP-SAFE) */
+async function idbTx(stores,op){try{const db=await idb();return await new Promise((res)=>{
+  const tx=db.transaction(stores,"readwrite",{durability:"strict"}); tx.oncomplete=()=>res(true); tx.onabort=()=>{idbFailed(tx);res(false);};
+  try{op(tx);}catch(e){idbFailed(null,e); try{tx.abort();}catch(_){} res(false);}});}
+  catch(e){idbFailed(null,e); if(e&&e.name==="InvalidStateError")_idb=null; return false;}}
+/* 사진 저장소 쓰기 실패 문구 — 저장 공간이면 그렇게, 아니면(연결 끊김·트랜잭션 오류) 저장 공간이라 하지 않음 */
+function idbWhy(){return "사진 저장소에 쓰지 못했습니다"+(idbErr==="QuotaExceededError"?"(저장 공간)":"");}
+/* 값 하나 읽기 — 없으면 null, 읽지 못하면(열기 실패·막힘·오류) undefined: 둘을 가른다 */
+async function idbGet(store,key){try{const db=await idb();return await new Promise((res)=>{
+  const t=db.transaction(store,"readonly").objectStore(store).get(key);
   t.onsuccess=()=>res(t.result==null?null:t.result);t.onerror=()=>res(undefined);});}catch(e){return undefined;}}
-async function memoImgSet(id,data){return idbWrite("memos",s=>s.put(data,id));}
-async function memoImgDel(id){return idbWrite("memos",s=>s.delete(id));}
-async function memoImgAll(){try{const db=await idb();return await new Promise((res)=>{
-  const out={};const st=db.transaction("memos","readonly").objectStore("memos");
-  const c=st.openCursor();c.onsuccess=e=>{const cur=e.target.result;if(cur){out[cur.key]=cur.value;cur.continue();}else res(out);};c.onerror=()=>res(out);});}catch(e){return {};}}
-async function memoImgClear(){return idbWrite("memos",s=>s.clear());}
+/* 사진·메모 그림 수 — 한 읽기 트랜잭션, 읽지 못하면 null */
+async function idbCount(){try{const db=await idb();return await new Promise((res)=>{
+  const tx=db.transaction(["photos","memos"],"readonly"), out={};
+  const a=tx.objectStore("photos").count(), b=tx.objectStore("memos").count();
+  a.onsuccess=()=>{out.photos=a.result;}; b.onsuccess=()=>{out.memos=b.result;};
+  tx.oncomplete=()=>res(out); tx.onabort=()=>res(null);});}catch(e){return null;}}
+/* 사진·메모 그림 전부 — 두 저장소를 한 읽기 트랜잭션으로 끝까지 읽었을 때만 {photos,memos}(프로토타입 없는 모음), 아니면 null(빈 묶음을 돌려주지 않음) */
+async function idbReadAll(){try{const db=await idb();return await new Promise((res)=>{
+  const tx=db.transaction(["photos","memos"],"readonly"), out={photos:Object.create(null),memos:Object.create(null)};
+  ["photos","memos"].forEach(n=>{const c=tx.objectStore(n).openCursor();
+    c.onsuccess=e=>{const cur=e.target.result;if(cur){out[n][cur.key]=cur.value;cur.continue();}};});
+  tx.oncomplete=()=>res(out); tx.onabort=()=>res(null);});}catch(e){return null;}}
+async function memoImgGet(key){try{const db=await idb();return await new Promise((res)=>{
+  const t=db.transaction("memos","readonly").objectStore("memos").get(key);
+  t.onsuccess=()=>res(t.result||null);t.onerror=()=>res(null);});}catch(e){return null;}}
+/* 메모 그림은 늘 새 키에 add(있는 키면 실패) — 덮어쓰지 않는다(WORKLOG-BACKUP-SAFE) */
+async function memoImgAdd(key,data){return idbWrite("memos",s=>s.add(data,key));}
+async function memoImgDel(key){return idbWrite("memos",s=>s.delete(key));}
+async function memoImgKeys(){try{const db=await idb();return await new Promise((res)=>{
+  const t=db.transaction("memos","readonly").objectStore("memos").getAllKeys();
+  t.onsuccess=()=>res(t.result);t.onerror=()=>res(null);});}catch(e){return null;}}
+/* 메모 그림 키 — 메모의 img(새로 그릴 때마다 새 키), 없으면 예전처럼 메모 ID. 수정 화면·상세·청소·백업·복원이 모두 이 함수로 */
+function memoImgKey(m){return m.img||m.id;}
+function newImgKey(id){const s="."+Date.now().toString(36)+Math.random().toString(36).slice(2,8); return String(id).slice(0,64-s.length)+s;} // 64자 안 — 복원 검사(TOKEN_RE)의 상한과 같게, 긴 메모 ID는 앞부분만
 async function photoGet(hak){try{const db=await idb();return await new Promise((res)=>{
   const t=db.transaction("photos","readonly").objectStore("photos").get(hak);
   t.onsuccess=()=>res(t.result||null); t.onerror=()=>res(null);});}catch(e){return null;}}
 async function photoSet(hak,data){return idbWrite("photos",s=>s.put(data,hak));}
-async function photoAll(){try{const db=await idb();return await new Promise((res)=>{
-  const out={}; const st=db.transaction("photos","readonly").objectStore("photos");
-  const c=st.openCursor(); c.onsuccess=e=>{const cur=e.target.result;
-    if(cur){out[cur.key]=cur.value;cur.continue();}else res(out);}; c.onerror=()=>res(out);});}catch(e){return {};}}
-async function photoClear(){return idbWrite("photos",s=>s.clear());}
-/* 사진 작업 잠금 — 사진팩·PDF·백업 복원·명단 교체는 한 번에 하나(진행 줄 덮어쓰기·중간 명단 바뀜·복원 섞임 막기) */
-let photoBusy="", photoGen=0; // photoGen — 일괄 작업(복원·명단·사진팩·PDF)이 시작될 때마다 늘어남: 그 전에 고른 사진은 쓰지 않는다
-function photoBusyToast(){toast(photoBusy==="복원"?"복원 중입니다 — 끝난 뒤 다시 해 주세요":photoBusy==="사진"?"사진을 저장하는 중입니다 — 끝난 뒤 다시 해 주세요":"사진을 가져오는 중입니다 — 끝난 뒤 다시 해 주세요");}
-function photoLock(what){if(photoBusy){photoBusyToast();return false;}photoBusy=what;if(what!=="사진")photoGen++;return true;}
+/* 사진 작업 잠금 — 사진팩·PDF·백업 복원·명단 교체·백업 만들기는 한 번에 하나(진행 줄 덮어쓰기·중간 명단 바뀜·복원 섞임·백업 사본 섞임 막기) */
+let photoBusy=""; // 사진 한 장도 고른 때부터 잠금을 쥐므로 그 사이 일괄 작업(복원·명단·사진팩·PDF)이 시작되지 않는다
+function photoBusyToast(){toast(photoBusy==="복원"?"복원 중입니다 — 끝난 뒤 다시 해 주세요":photoBusy==="사진"?"사진을 저장하는 중입니다 — 끝난 뒤 다시 해 주세요":photoBusy==="백업"?"백업을 만드는 중입니다 — 끝난 뒤 다시 해 주세요":"사진을 가져오는 중입니다 — 끝난 뒤 다시 해 주세요");}
+function photoLock(what){if(!appReady||restoring){toast(restoring?"복원 중입니다 — 끝난 뒤 다시 해 주세요":"관리일지를 여는 중입니다");return false;} // 켤 때 정리 전(다른 창 대기 포함)·복원 중에는 사진·명단·복원 작업을 시작하지 않음
+  if(photoBusy){photoBusyToast();return false;}photoBusy=what;return true;}
 function photoUnlock(){photoBusy="";}
 /* 저장 실패 안내 — 사진팩·PDF가 같은 문구를 씀 */
 function saveFailNote(n){return n?` · 저장 실패 ${n}명 — 태블릿 저장 공간을 확인하세요`:"";}
@@ -1538,30 +1582,33 @@ function saveContact(){if(!curStu)return;
 
 /* 사진 */
 function pickPhoto(){if(photoBusy)return photoBusyToast(); document.getElementById("photo-input").click();} // 사진팩·PDF·복원 중에는 찍지 않음 — 진행 중인 작업이 방금 찍은 사진을 지우거나 덮지 않게
-function onPhoto(ev){const f=ev.target.files[0]; if(!f||!curStu)return;
-  if(photoBusy){photoBusyToast();ev.target.value="";return;}
-  const hak=curStu.hak, gen=photoGen; // 고른 때의 학생과 일괄 작업 차례 — 처리 중에 다른 학생을 열어도 이 학번에만 쓰고, 그 사이 복원·명단 교체·가져오기가 있었으면 쓰지 않는다
+function onPhoto(ev){const f=ev.target.files[0]; if(!f||!curStu){ev.target.value="";return;}
+  // 고른 때부터 저장이 끝날 때까지 "사진" 잠금 — 읽고 줄이는 사이 백업·사진팩·복원이 끼지 않게(수동 백업은 다시 하라고 알리고, 자동 백업은 건너뜀 — WORKLOG-BACKUP-SAFE)
+  if(!photoLock("사진")){ev.target.value="";return;}
+  const hak=curStu.hak; // 고른 때의 학생 — 처리 중에 다른 학생을 열어도 이 학번에만 쓴다
+  const end=m=>{photoUnlock(); if(m)toast(m);};
   const rd=new FileReader();
+  rd.onerror=rd.onabort=()=>end("사진을 읽지 못했습니다");
   rd.onload=e=>{const img=new Image();
-    img.onload=async()=>{const max=480;let w=img.width,h=img.height;
-      if(w>h&&w>max){h=h*max/w;w=max;}else if(h>max){w=w*max/h;h=max;}
-      const cv=document.createElement("canvas");cv.width=w;cv.height=h;cv.getContext("2d").drawImage(img,0,0,w,h);
-      const data=cv.toDataURL("image/jpeg",0.8);
-      if(photoBusy){photoBusyToast();return;} // 처리하는 사이 사진 작업이 시작됐으면 쓰지 않음
-      if(gen!==photoGen){toast("그 사이 명단·사진을 바꿔 저장하지 않았습니다 — 다시 찍어 주세요");return;}
-      photoLock("사진"); let ok=false; // 쓰는 동안 일괄 작업이 시작되지 않게
+    img.onerror=()=>end("사진을 열 수 없습니다");
+    img.onload=async()=>{let data;
+      try{const max=480;let w=img.width,h=img.height;
+        if(w>h&&w>max){h=h*max/w;w=max;}else if(h>max){w=w*max/h;h=max;}
+        const cv=document.createElement("canvas");cv.width=w;cv.height=h;cv.getContext("2d").drawImage(img,0,0,w,h);
+        data=cv.toDataURL("image/jpeg",0.8);}catch(err){return end("사진을 처리하지 못했습니다");}
+      let ok=false;
       try{ok=await photoSet(hak,data);}finally{photoUnlock();}
       if(!ok){toast("사진 저장 실패 — 태블릿 저장 공간을 확인하세요");return;}
       if(curStu&&curStu.hak===hak){const ph=document.getElementById("stu-photo");ph.style.backgroundImage="url('"+data+"')";ph.innerHTML='<div class="ph-edit">변경</div>';}
       const th=document.getElementById("pho-"+hak); if(th)th.style.backgroundImage="url('"+data+"')";
       toast("사진 저장됨");};
     img.src=e.target.result;};
-  rd.readAsDataURL(f); ev.target.value="";}
+  try{rd.readAsDataURL(f);}catch(e){end("사진을 읽지 못했습니다");} ev.target.value="";}
 
 function catOptionsHTML(){
   let h="";
   const block=(t,arr)=>{
-    const byG={}; arr.forEach((c,i)=>{(byG[c.g]=byG[c.g]||[]).push({...c,i});});
+    const byG=Object.create(null); arr.forEach((c,i)=>{(byG[c.g]=byG[c.g]||[]).push({...c,i});}); // 묶음 이름이 "__proto__"·"constructor"여도 끼지 않게(WORKLOG-BACKUP-SAFE)
     Object.keys(byG).forEach(g=>{
       h+=`<optgroup label="${t==="demerit"?"벌점":"상점"} · ${esc(g)}">`;
       byG[g].forEach(c=>{h+=`<option value="${t}:${c.i}">${esc(c.name)} (${t==="demerit"?"-":"+"}${c.pt})</option>`;});
@@ -1768,7 +1815,8 @@ async function renderSaveStatus(){
   let nPhone=0,nNote=0;
   Object.values(DB.contacts||{}).forEach(c=>{if(c&&(c.phone||c.phone2||c.phone3))nPhone++; if(c&&c.note)nNote++;});
   el.innerHTML=`현재 저장: 연락처 <b>${nPhone}</b>명 · 특이사항 <b>${nNote}</b>명 · 사진 <b>…</b>명`;
-  try{const ph=await photoAll(); el.innerHTML=`현재 저장: 연락처 <b>${nPhone}</b>명 · 특이사항 <b>${nNote}</b>명 · 사진 <b>${Object.keys(ph).length}</b>명`;}catch(e){}
+  const n=await idbCount(); // 수만 셈 — 읽지 못하면 0이 아니라 "확인할 수 없음"
+  el.innerHTML=`현재 저장: 연락처 <b>${nPhone}</b>명 · 특이사항 <b>${nNote}</b>명 · 사진 `+(n?`<b>${n.photos}</b>명`:"<b>확인할 수 없음</b>");
 }
 
 /* 오프라인 준비 — 이 창의 서비스 워커에게 이번 판의 화면·업무 공유를 지문이 맞게 저장해 두었는지 묻는다(WORKLOG-SW-ATOMIC) */
@@ -1901,6 +1949,7 @@ function delTodo(id){
 }
 /* 할일 알림 (앱 시작 시) */
 function checkTodoNotify(){
+  if(!appReady||restoring)return; // 복원 중에는 알림 상태·화면을 건드리지 않음 — 복원이 끝나면 확정된 일지로 다시 계산(WORKLOG-BACKUP-SAFE)
   const today=todayStr(); const overdue=[];
   Object.entries(DB.todos||{}).forEach(([ds,arr])=>{
     if(ds<=today) arr.filter(t=>!t.done&&t.notified!==today).forEach(t=>overdue.push({ds,t}));
@@ -1970,27 +2019,27 @@ function memoPen(btn,c){memoColor=c;memoErase=false;document.querySelectorAll("#
 function memoEraser(btn){memoErase=true;document.querySelectorAll("#memo-new .mt").forEach(b=>b.classList.remove("act"));btn.classList.add("act");}
 function memoClear(){if(memoSaving)return; memoEditTok++; memoSetupCanvas();}
 async function saveMemo(){if(memoSaving)return;
-  if(photoBusy==="복원"){photoBusyToast();return;} // 복원이 메모 그림을 지우는 중 — 입력은 그대로 두고 끝난 뒤 다시
+  if(!appReady||restoring){toast(restoring?"복원 중입니다 — 끝난 뒤 다시 해 주세요":"관리일지를 여는 중입니다");return;} // 켤 때 정리 전·복원 중에는 그림도 쓰지 않음
+  if(photoBusy==="복원"||photoBusy==="백업"){photoBusyToast();return;} // 복원이 메모 그림을 바꾸는 중·백업이 사본을 만드는 중 — 입력은 그대로 두고 끝난 뒤 다시
   memoSaving=true; memoDrawing=false; try{await saveMemoNow();}finally{memoSaving=false;}} // 펜을 내린 채 눌러도 그 뒤 획은 받지 않음
 async function saveMemoNow(){
   const text=document.getElementById("memo-text").value.trim();
   if(!text&&!memoDrawn&&!memoEditingId){toast("메모 내용이나 그림을 입력하세요");return;}
   // 전부 저장하거나 아무것도 바꾸지 않음 — 그린 그림을 먼저 저장하고, 실패하면 메모를 만들거나 고치지 않고 글·그림 입력을 그대로 둔다(WORKLOG-PHOTO-SAVE)
+  // 그림은 늘 새 키에 add — 옛 그림은 덮지도 그 자리에서 지우지도 않고, 켤 때 청소가 어느 메모도 가리키지 않는 그림을 지운다(WORKLOG-BACKUP-SAFE)
   const editing=memoEditingId, m=editing?DB.memos.find(x=>x.id===editing):null; if(editing&&!m)return;
-  const id=editing||uid(), ts=Date.now(), db0=DB; let imgOk=false, prevImg=null;
-  // 먼저 저장한 그림을 전 상태로 — 수정이면 읽어 둔 옛 그림을 다시 쓰고, 옛 그림이 없었거나 새 메모면 지운다
-  const undoImg=async()=>{if(imgOk&&!await(prevImg?memoImgSet(id,prevImg):memoImgDel(id)))toast("저장 공간 부족 — 그림을 되돌리지 못했습니다. 백업 후 정리하세요");};
+  const id=editing||uid(), ts=Date.now(), db0=DB; let key=null;
+  const undoImg=async()=>{if(key)await memoImgDel(key);}; // 방금 add한 그 키만 지움 — 실패해도 어느 메모도 가리키지 않아 켤 때 청소가 지움
   if(memoDrawn){
-    if(editing&&m.hasImg){prevImg=await memoImgPeek(id); // 수정은 같은 키에 덮어쓰므로 옛 그림을 읽어 둠 — 읽지 못하면 덮지 않는다(없음과 구분)
-      if(prevImg===undefined){toast("옛 그림을 읽지 못해 저장하지 않았습니다 — 잠시 뒤 다시 해 주세요");return;}}
-    try{imgOk=await memoImgSet(id,document.getElementById("memo-canvas").toDataURL("image/jpeg",0.85));}catch(e){}
-    if(!imgOk){toast("그림 저장 실패 — 태블릿 저장 공간을 확인하세요(메모는 저장하지 않았습니다)");return;}}
+    let data=null; try{data=document.getElementById("memo-canvas").toDataURL("image/jpeg",0.85);}catch(e){}
+    for(let i=0;data&&i<2&&!key;i++){const k=newImgKey(id); if(await memoImgAdd(k,data))key=k;} // 키가 겹치면(아주 드묾) 새 난수로 한 번 더
+    if(!key){toast("그림 저장 실패 — 태블릿 저장 공간을 확인하세요(메모는 저장하지 않았습니다)");return;}}
   if(DB!==db0||(editing&&!DB.memos.includes(m))){toast("그 사이 일지가 바뀌어 메모를 저장하지 않았습니다");await undoImg();return;} // 복원과는 서로 막지만 한 번 더 확인
   if(editing){
-    // 수정 모드 — 그림을 새로 저장했을 때만 hasImg를 켜고, 그리지 않았으면 옛 그림 그대로. 일지 저장이 실패하면 되돌리고 입력을 그대로 둔다(save()가 안내)
-    const old={text:m.text,ts:m.ts,hasImg:m.hasImg};
-    m.text=text; m.ts=ts; if(imgOk)m.hasImg=true;
-    if(!save()){Object.assign(m,old); await undoImg(); return;} // 일지 저장 실패 — 메모와 그림 모두 전 상태로
+    // 수정 모드 — 그림을 새로 저장했을 때만 hasImg를 켜고 새 키를 가리킴, 그리지 않았으면 옛 그림 그대로. 일지 저장이 실패하면 되돌리고 입력을 그대로 둔다(save()가 안내)
+    const old={text:m.text,ts:m.ts,hasImg:m.hasImg,img:m.img};
+    m.text=text; m.ts=ts; if(key){m.hasImg=true; m.img=key;}
+    if(!save()){Object.assign(m,old); if(old.img===undefined)delete m.img; await undoImg(); return;} // 일지 저장 실패 — 메모는 전 상태로, 새 그림은 지움
     memoEditingId=null; memoEditTok++;
     document.getElementById("memo-modal-title").textContent="📝 메모장";
     document.getElementById("memo-save-btn").textContent="💾 메모 저장";
@@ -1998,7 +2047,7 @@ async function saveMemoNow(){
     document.getElementById("memo-text").value=""; memoSetupCanvas();
     toast("메모 수정됨"); memoTab("list");
   }else{
-    const rec={id,ts,text,hasImg:imgOk}; DB.memos.unshift(rec);
+    const rec={id,ts,text,hasImg:!!key}; if(key)rec.img=key; DB.memos.unshift(rec);
     if(!save()){DB.memos.splice(DB.memos.indexOf(rec),1); await undoImg(); return;} // 일지 저장 실패 — 메모를 빼고 먼저 저장한 그림도 지움(끝날 때까지 잠금 유지), 입력은 그대로
     memoEditTok++; document.getElementById("memo-text").value=""; memoSetupCanvas();
     toast("메모 저장됨"); memoTab("list");
@@ -2026,7 +2075,7 @@ async function startEditMemo(){if(memoSaving)return;
     memoSetupCanvas();
     if(m.hasImg){const tok=memoLoadTok; memoLoading=true; // 옛 그림이 그려질 때까지 그리기를 받지 않음(그 사이 그린 획이 덮이거나 저장에서 빠지지 않게)
       const done=()=>{if(tok===memoLoadTok)memoLoading=false;};
-      const data=await memoImgGet(m.id); if(tok!==memoLoadTok)return; if(!data){done();return;}
+      const data=await memoImgGet(memoImgKey(m)); if(tok!==memoLoadTok)return; if(!data){done();return;}
       const img=new Image();img.onload=()=>{if(tok!==memoLoadTok)return;memoCtx.drawImage(img,0,0,document.getElementById("memo-canvas").clientWidth,420);memoDrawn=false;memoLoading=false;};
       img.onerror=done; img.src=data;}
   });
@@ -2035,25 +2084,28 @@ function memoStamp(ts){const d=new Date(ts);return`${String(d.getMonth()+1).padS
 function renderMemoList(){
   const box=document.getElementById("memo-list"); if(!box)return;
   if(!DB.memos.length){box.innerHTML='<div class="empty">저장된 메모가 없습니다.</div>';return;}
-  box.innerHTML=DB.memos.map(m=>{
+  box.innerHTML=DB.memos.map((m,i)=>{
     const first=(m.text||"").split("\n")[0]||(m.hasImg?"(손그림 메모)":"(빈 메모)");
-    return `<div class="memo-item" onclick="viewMemo('${m.id}')">
+    return `<div class="memo-item" data-i="${i}">
       <span class="mi-d">${memoStamp(m.ts)}</span><span class="mi-t">${esc(first)}</span>${m.hasImg?'<span class="mi-pen">🖊</span>':""}</div>`;
   }).join("");
+  memoListClicks(box,".memo-item");
 }
+/* 메모 목록 누르기 — 메모 ID를 HTML 속성에 넣지 않고 데이터로 넘김(WORKLOG-BACKUP-SAFE) */
+function memoListClicks(box,sel){box.querySelectorAll(sel).forEach(el=>{const m=DB.memos[+el.dataset.i]; if(m){const id=m.id; el.addEventListener("click",()=>viewMemo(id));}});}
 async function viewMemo(id){if(memoSaving)return; // 저장·되돌리기가 끝나기 전에 그림을 읽지 않음
   const m=DB.memos.find(x=>x.id===id);if(!m)return;curMemoId=id;
   document.getElementById("memoview-title").textContent="📝 "+memoStamp(m.ts);
-  let h=m.text?`<div style="white-space:pre-wrap;font-size:15px">${esc(m.text)}</div>`:"";
-  if(m.hasImg){const data=await memoImgGet(id);if(data)h+=`<img class="memoview-img" src="${data}">`;}
-  if(!h)h='<div class="empty">내용 없음</div>';
-  document.getElementById("memoview-body").innerHTML=h; showOv("ov-memoview");
+  const data=m.hasImg?await memoImgGet(memoImgKey(m)):null;
+  const body=document.getElementById("memoview-body");
+  body.innerHTML=m.text?`<div style="white-space:pre-wrap;font-size:15px">${esc(m.text)}</div>`:(data?"":'<div class="empty">내용 없음</div>');
+  if(data){const img=document.createElement("img");img.className="memoview-img";img.src=data;body.appendChild(img);} // 그림은 속성으로만 — 값이 HTML로 읽히지 않게
+  showOv("ov-memoview");
 }
 async function delCurMemo(){if(memoSaving)return; if(photoBusy==="복원")return photoBusyToast();
   if(!curMemoId)return;if(!confirm("이 메모를 삭제할까요?"))return;
-  const m=DB.memos.find(x=>x.id===curMemoId);
-  DB.memos=DB.memos.filter(x=>x.id!==curMemoId);save();
-  if(m&&m.hasImg){try{await memoImgDel(curMemoId);}catch(e){}}
+  const prev=DB.memos; DB.memos=DB.memos.filter(x=>x.id!==curMemoId);
+  if(!save()){DB.memos=prev;return;} // 일지 저장 실패 — 메모를 되돌림(save가 알림). 그림은 그 자리에서 지우지 않음 — 켤 때 청소가 지움(WORKLOG-BACKUP-SAFE)
   curMemoId=null;closeOv("ov-memoview");renderMemoList();toast("메모 삭제됨");
 }
 
@@ -2065,12 +2117,13 @@ function toggleJrMemo(){
 function renderJrMemoPanel(){
   const box=document.getElementById("jr-memo-list"); if(!box)return;
   if(!DB.memos.length){box.innerHTML='<div class="empty">저장된 메모가 없습니다.</div>';return;}
-  box.innerHTML=DB.memos.slice(0,8).map(m=>{
+  box.innerHTML=DB.memos.slice(0,8).map((m,i)=>{
     const first=(m.text||"").split("\n")[0]||(m.hasImg?"(손그림)":"");
-    return `<div class="jr-mp-item" onclick="viewMemo('${m.id}')">
+    return `<div class="jr-mp-item" data-i="${i}">
       <div class="jmpi-d">${memoStamp(m.ts)}</div>
       <div class="jmpi-t">${esc(first)}</div></div>`;
   }).join("");
+  memoListClicks(box,".jr-mp-item");
 }
 
 
@@ -2085,20 +2138,29 @@ function renderRosterStatus(){
   document.getElementById("roster-status").innerHTML=`현재 명단: <b>${esc(rosterMeta.source)}</b> · 총 ${STUDENTS.length}명 (1학년 ${STUDENTS.filter(s=>s.grade===1).length} / 2학년 ${STUDENTS.filter(s=>s.grade===2).length} / 3학년 ${STUDENTS.filter(s=>s.grade===3).length})${rosterMeta.when?" · "+esc(rosterMeta.when):""}`;
 }
 
-/* 백업 (시·분 포함) */
-async function buildBackupPayload(){
-  const photos=await photoAll();
-  const memoImgs=await memoImgAll();
-  return {_app:"dormJournal",_ver:2,exportedAt:new Date().toISOString(),
-    roster:{students:STUDENTS,meta:rosterMeta},data:DB,photos,memoImgs};
+/* 백업 (시·분 포함) — 한 시점의 완성본만: "백업" 잠금 안에서 사진·그림을 한 읽기 트랜잭션으로 끝까지 읽었을 때만, 그 순간의 일지·명단과 묶어
+   문자열 하나로 만든다(메모가 가리키는 그림만). 읽지 못하면 null — 빈 묶음으로 만들지 않음(WORKLOG-BACKUP-SAFE) */
+async function snapBackup(){
+  if(!appReady||restoring||memoSaving||photoBusy)return "busy"; // 켤 때 정리 전·복원 중·사진팩·PDF·사진 한 장·메모 저장 중이면 만들지 않음
+  photoLock("백업");
+  try{const all=await idbReadAll(); if(!all)return null;
+    const memoImgs=Object.create(null); let miss=0; // miss — 펜 표시 메모인데 기기에 그림이 없어 빠진 장수(결정 13: 백업은 만들고 알림)
+    for(const m of DB.memos){if(!m.hasImg)continue; const k=String(memoImgKey(m)); if(all.memos[k]!==undefined)memoImgs[k]=all.memos[k]; else miss++;}
+    return {at:new Date(), nPhotos:Object.keys(all.photos).length, miss, json:JSON.stringify({_app:"dormJournal",_ver:2,exportedAt:new Date().toISOString(),
+      roster:{students:STUDENTS,meta:rosterMeta},data:DB,photos:all.photos,memoImgs})};
+  }finally{photoUnlock();}
 }
+const BUSY_NOTE="사진·메모 작업 중입니다 — 끝난 뒤 다시 해 주세요", READ_NOTE="사진·그림을 읽지 못해 백업하지 않았습니다 — 잠시 뒤 다시 해 주세요";
+const missNote=b=>b.miss?` · 메모 그림 ${b.miss}장이 기기에 없어 백업에 빠졌습니다`:"";
 async function doBackup(){
   toast("백업 준비 중...");
-  const payload=await buildBackupPayload();
-  const blob=new Blob([JSON.stringify(payload)],{type:"application/json"});
+  const b=await snapBackup();
+  if(b==="busy")return toast(BUSY_NOTE);
+  if(!b)return toast(READ_NOTE);
+  const blob=new Blob([b.json],{type:"application/json"});
   const a=document.createElement("a");a.href=URL.createObjectURL(blob);
   a.download=`기숙사관리일지_백업_${nowStamp()}.json`;a.click();URL.revokeObjectURL(a.href);
-  toast(`백업 완료 (학생 ${STUDENTS.length} · 사진 ${Object.keys(payload.photos).length} · 기록 ${DB.demerits.length+DB.counsels.length+DB.journal.length}건)`);
+  toast(`백업 완료 (학생 ${STUDENTS.length} · 사진 ${b.nPhotos} · 기록 ${DB.demerits.length+DB.counsels.length+DB.journal.length}건)`+missNote(b));
 }
 
 /* ===== 구글 드라이브 백업 ===== */
@@ -2120,83 +2182,105 @@ function gInitClient(){
   }
   return true;
 }
-let gTokenCb=null;
+let gTokenCb=null, gTokenP=null;
+/* 인증 — 요청은 한 번에 하나(자동 백업과 [구글 연결]이 겹치면 같은 결과를 기다림: 콜백 한 칸을 덮어 앞 요청이 끝나지 않는 일이 없게).
+   취소·실패·2분 안에 답이 없으면 false로 끝냄 — 드라이브 백업의 "진행 중"이 풀리게(WORKLOG-BACKUP-SAFE) */
 function gGetToken(interactive){ // Promise<bool>
-  return new Promise(res=>{
-    if(gAccessToken && Date.now()<gTokenExp-60000) return res(true);
-    if(!gInitClient()) return res(false);
-    gTokenCb=res;
-    try{ gTokenClient.requestAccessToken({prompt: interactive?"consent":""}); }
-    catch(e){ gTokenCb=null; res(false); }
-  });
+  if(gAccessToken && Date.now()<gTokenExp-60000) return Promise.resolve(true);
+  if(gTokenP) return gTokenP;
+  if(!gInitClient()) return Promise.resolve(false);
+  let fin; // 약속을 먼저 gTokenP에 걸고 요청 — 요청이 바로 예외를 던져도 끝난 약속이 gTokenP에 남지 않게
+  const p=gTokenP=new Promise(res=>{fin=ok=>{clearTimeout(t); if(gTokenCb===fin)gTokenCb=null; if(gTokenP===p)gTokenP=null; res(ok);};});
+  const t=setTimeout(()=>fin(false),120000);
+  gTokenCb=fin;
+  try{ gTokenClient.requestAccessToken({prompt: interactive?"consent":""}); }
+  catch(e){ fin(false); }
+  return p;
 }
-async function gFetch(url,opts){ opts=opts||{}; opts.headers=Object.assign({Authorization:"Bearer "+gAccessToken},opts.headers||{}); 
+async function gFetch(url,opts){ opts=opts||{}; opts.headers=Object.assign({Authorization:"Bearer "+gAccessToken},opts.headers||{});
   const r=await fetch(url,opts); if(r.status===401){gAccessToken="";throw new Error("auth");} return r; }
-async function gEnsureFolder(){
-  const cfg=gd(); const fname=gdriveFolder();
-  // 캐시된 폴더 ID가 있고 이름도 일치하면 검증
-  if(cfg.folderId && cfg.folderName===fname){
-    try{const r=await gFetch(`https://www.googleapis.com/drive/v3/files/${cfg.folderId}?fields=id,trashed`);
-      if(r.ok){const j=await r.json(); if(j.id&&!j.trashed)return cfg.folderId;}}catch(e){}
+/* 드라이브 검색식의 문자열 — 역슬래시·작은따옴표를 이스케이프(따옴표가 든 제목도 검색식이 깨지지 않게) */
+const gq=s=>String(s).replace(/\\/g,"\\\\").replace(/'/g,"\\'");
+/* 올릴 폴더 — 이 기기에 저장된 폴더 ID를 제목과 상관없이 계속 씀(결정 12: 복원한 제목이 올릴 곳을 바꾸지 않게).
+   ID가 없을 때만 제목으로 찾거나 만들고, 저장된 폴더가 없어졌거나 휴지통이면 [구글 연결](allowNew)에서만 새로 정함. 확인·검색·만들기 오류는 그대로 실패 */
+async function gEnsureFolder(allowNew){
+  const cfg=gd();
+  if(cfg.folderId){
+    const r=await gFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cfg.folderId)}?fields=id,trashed`);
+    if(r.ok){const j=await r.json(); if(j.id===cfg.folderId&&!j.trashed)return cfg.folderId;}
+    else if(r.status!==404)throw new Error("folder "+r.status); // 확인하지 못함 — 다른 폴더로 바꾸지 않음
+    if(!allowNew)throw gErr("folder");
   }
-  // 검색
-  const q=encodeURIComponent(`name='${fname}' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
+  if(restoring)throw gErr("restoring"); // 기다리는 사이 복원이 시작됐으면 설정을 쓰지 않음
+  const fname=gdriveFolder();
+  const q=encodeURIComponent(`name='${gq(fname)}' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
   let r=await gFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)`);
-  let j=await r.json();
-  if(j.files&&j.files.length){cfg.folderId=j.files[0].id;cfg.folderName=fname;save();return cfg.folderId;}
-  // 없으면 생성
-  r=await gFetch("https://www.googleapis.com/drive/v3/files?fields=id",{method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({name:fname,mimeType:"application/vnd.google-apps.folder"})});
-  j=await r.json(); cfg.folderId=j.id; cfg.folderName=fname; save(); return cfg.folderId;
+  if(!r.ok)throw new Error("folder search "+r.status); // 검색 오류를 "없음"으로 보지 않음 — 같은 이름 폴더를 또 만들지 않게
+  let j=await r.json(), id=j.files&&j.files.length?j.files[0].id:"";
+  if(!id){
+    r=await gFetch("https://www.googleapis.com/drive/v3/files?fields=id",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({name:fname,mimeType:"application/vnd.google-apps.folder"})});
+    if(!r.ok)throw new Error("folder create "+r.status);
+    j=await r.json(); id=j.id; if(!id)throw new Error("folder create");
+  }
+  if(restoring)throw gErr("restoring");
+  cfg.folderId=id; cfg.folderName=fname; save(); return id;
 }
-/* 파일 1개 검색 (drive.file 범위 내) */
+/* 파일 1개 검색 (drive.file 범위 내) — 검색 오류는 "없음"이 아니라 실패 */
 async function gFindFile(name,folderId){
-  const q=encodeURIComponent(`name='${name}' and '${folderId}' in parents and trashed=false`);
+  const q=encodeURIComponent(`name='${gq(name)}' and '${gq(folderId)}' in parents and trashed=false`);
   const r=await gFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)`);
+  if(!r.ok)throw new Error("find "+r.status);
   const j=await r.json(); return (j.files&&j.files.length)?j.files[0]:null;
 }
-/* 파일 생성 or 덮어쓰기 (existingId 있으면 PATCH) */
+/* 파일 생성 or 덮어쓰기 (existingId 있으면 PATCH) — 보냈는데 답을 받지 못하면(연결 끊김·응답 읽기 실패) "unknown": 바뀌었는지 모름 */
 async function gPutFile(name,jsonStr,folderId,existingId){
   const form=new FormData();
   const meta=existingId?{name}:{name,parents:[folderId]};
   form.append("metadata",new Blob([JSON.stringify(meta)],{type:"application/json"}));
   form.append("file",new Blob([jsonStr],{type:"application/json"}));
   const url=existingId
-    ?`https://www.googleapis.com/upload/drive/v3/files/${existingId}?uploadType=multipart&fields=id,name`
+    ?`https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingId)}?uploadType=multipart&fields=id,name`
     :`https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name`;
-  const r=await gFetch(url,{method:existingId?"PATCH":"POST",body:form});
+  let r; try{r=await gFetch(url,{method:existingId?"PATCH":"POST",body:form});}catch(e){if(e&&e.message==="auth")throw e; throw new Error("unknown");}
   if(!r.ok)throw new Error("upload "+r.status);
-  return await r.json();
+  try{return await r.json();}catch(e){throw new Error("unknown");}
 }
-/* 30일 이전 날짜 파일 자동 삭제 */
+/* 보관 일수 이전 날짜 파일 자동 삭제 — 이 앱이 만드는 날짜 이름 파일(YYYY-MM-DD.json)만, 다른 파일은 건드리지 않음(결정 12) */
 async function gCleanOld(folderId,keepDays){
   try{
-    const q=encodeURIComponent(`'${folderId}' in parents and trashed=false`);
+    const q=encodeURIComponent(`'${gq(folderId)}' in parents and trashed=false`);
     const r=await gFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,createdTime)&orderBy=createdTime`);
+    if(!r.ok)return;
     const j=await r.json(); if(!j.files)return;
     const cutoff=Date.now()-(keepDays||30)*86400000;
     for(const f of j.files){
-      if(f.name==="최신.json")continue;
+      if(!/^\d{4}-\d{2}-\d{2}\.json$/.test(f.name))continue;
       if(new Date(f.createdTime).getTime()<cutoff){
-        try{await gFetch(`https://www.googleapis.com/drive/v3/files/${f.id}`,{method:"DELETE"});}catch(e){}
+        try{await gFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.id)}`,{method:"DELETE"});}catch(e){}
       }
     }
   }catch(e){}
 }
-async function gUploadBackup(){
-  const folderId=await gEnsureFolder();
-  const payload=await buildBackupPayload();
-  const jsonStr=JSON.stringify(payload);
+/* 보관 일수 — 쓸 때 1~3650 정수로 묶음(아니면 30) */
+function keepDaysOf(){const k=+gd().keepDays;return Number.isInteger(k)&&k>=1&&k<=3650?k:30;}
+const gErr=(code,day)=>Object.assign(new Error(code),{day});
+/* 올리기 — 먼저 만든 불변 사본 b 하나를 두 파일에 같은 내용으로 */
+async function gUploadBackup(b){
+  const folderId=await gEnsureFolder(false);
+  if(restoring)throw gErr("restoring"); // 폴더를 확인하는 사이 복원이 시작됐으면 올리지 않음
+  const d=b.at, dayName=d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")+".json"; // 날짜 파일 이름은 사본을 만든 때로
   // 1) 최신.json 덮어쓰기 (항상 최신 상태 유지)
   const latest=await gFindFile("최신.json",folderId);
-  await gPutFile("최신.json",jsonStr,folderId,latest?latest.id:null);
-  // 2) 날짜별 파일 (하루 1개 덮어쓰기 → 최대 30개)
-  const dayName=todayStr()+".json";
-  const dayFile=await gFindFile(dayName,folderId);
-  const uploaded=await gPutFile(dayName,jsonStr,folderId,dayFile?dayFile.id:null);
+  await gPutFile("최신.json",b.json,folderId,latest?latest.id:null);
+  // 2) 날짜별 파일 (하루 1개 덮어쓰기 → 최대 30개) — 실패면 최신.json만 바뀐 것을, 결과를 모르면 모른다고, 인증 만료면 다시 연결하라고 밝힘
+  let uploaded;
+  try{const dayFile=await gFindFile(dayName,folderId);
+    uploaded=await gPutFile(dayName,b.json,folderId,dayFile?dayFile.id:null);}
+  catch(e){const m=e&&e.message; throw gErr(m==="auth"?"dayAuth":m==="unknown"?"dayUnknown":"day",dayName);}
   // 3) 보관 일수 이전 날짜 파일 자동 삭제
-  gCleanOld(folderId,gd().keepDays||30);
+  gCleanOld(folderId,keepDaysOf());
   return uploaded;
 }
 async function driveConnect(){
@@ -2204,15 +2288,33 @@ async function driveConnect(){
   toast("구글 연결 중...");
   const ok=await gGetToken(true);
   if(!ok){toast("구글 연결 취소/실패");return;}
-  try{ await gEnsureFolder(); renderDriveStatus(); toast("구글 드라이브 연결됨"); }
-  catch(e){ toast("폴더 준비 실패 — 권한을 확인하세요"); }
+  try{ await gEnsureFolder(true); renderDriveStatus(); toast("구글 드라이브 연결됨"); } // 사용자가 누른 연결 — 저장된 폴더가 없어졌으면 여기서만 새로 정함
+  catch(e){ toast(e&&e.message==="restoring"?"복원 중입니다 — 끝난 뒤 다시 해 주세요":"폴더 준비 실패 — 권한을 확인하세요"); }
 }
+let driveBusy=false; // 드라이브 올리기는 창 안에서 한 번에 하나 — 늦게 끝난 옛 사본이 새 사본을 덮지 않게
 async function driveBackupNow(interactive){
+  const say=interactive!==false;
+  if(!appReady||restoring){if(say)toast(restoring?"복원 중입니다 — 끝난 뒤 다시 해 주세요":"관리일지를 여는 중입니다");return;} // 폴더 저장(save)·사본을 만들지 않음(정리 전에는 일지·설정도 아직 읽지 않음)
   const cfg=gd(); if(!cfg.clientId){toast("클라이언트 ID를 입력하세요");return;}
-  const ok=await gGetToken(interactive!==false);
-  if(!ok){ if(interactive!==false)toast("구글 인증 필요 — [구글 연결]을 먼저 눌러주세요"); return; }
-  try{ const f=await gUploadBackup(); renderDriveStatus(f.name); if(interactive!==false)toast("드라이브 업로드 완료: "+f.name); }
-  catch(e){ if(interactive!==false)toast("업로드 실패 — 연결/권한 확인"); }
+  if(driveBusy){if(say)toast("드라이브 백업이 이미 진행 중입니다");return;}
+  driveBusy=true;
+  try{
+    // 사본을 먼저 — 사진·메모 작업 중이거나 읽지 못하면 인증·폴더 준비를 하지 않음(이번 회차 건너뜀)
+    const b=await snapBackup();
+    if(b==="busy"){if(say)toast(BUSY_NOTE);return;}
+    if(!b){if(say)toast(READ_NOTE);return;}
+    const ok=await gGetToken(say);
+    if(restoring){if(say)toast("복원 중입니다 — 끝난 뒤 다시 해 주세요");return;} // 인증을 기다리는 사이 복원이 시작됐으면(되돌리기 실패로 막힌 때도) 폴더를 건드리지 않음
+    if(!ok){ if(say)toast("구글 인증 필요 — [구글 연결]을 먼저 눌러주세요"); return; }
+    try{ const f=await gUploadBackup(b); renderDriveStatus(f.name); if(say)toast("드라이브 업로드 완료: "+f.name+missNote(b)); }
+    catch(e){ if(!say)return; const c=e&&e.message; // 자동은 조용히(이번 회차 건너뜀)
+      toast(c==="restoring"?"복원 중입니다 — 끝난 뒤 다시 해 주세요":c==="folder"?"드라이브 폴더를 찾지 못했습니다 — [구글 연결]을 다시 눌러 주세요"
+        :c==="auth"?"구글 인증이 끝났습니다 — [구글 연결]을 다시 눌러 주세요"
+        :c==="day"?`최신.json만 바뀌고 날짜 파일(${e.day})은 올리지 못했습니다 — 연결 확인 뒤 다시 해 주세요`
+        :c==="dayAuth"?`최신.json만 바뀌고 날짜 파일(${e.day})은 구글 인증이 끝나 올리지 못했습니다 — [구글 연결]을 다시 눌러 주세요`
+        :c==="dayUnknown"?`최신.json은 바뀌었고 날짜 파일(${e.day})은 올라갔는지 확인하지 못했습니다 — 연결 확인 뒤 다시 해 주세요`
+        :"업로드 실패 — 연결/권한 확인"); }
+  }finally{driveBusy=false;}
 }
 function toggleDriveSettings(){
   const p=document.getElementById("gd-settings-panel");
@@ -2232,46 +2334,194 @@ function renderDriveStatus(lastName){
   let s=cfg.clientId?"✅ 클라이언트 ID 등록됨":"❌ 클라이언트 ID 미등록";
   s+=cfg.folderId?` · 📁 폴더 연결됨(<b>${esc(cfg.folderName||gdriveFolder())}</b>)`:" · 📁 폴더 미연결";
   s+=cfg.auto?" · 🔄 자동 ON":" · 자동 OFF";
-  s+=` · 보관 <b>${cfg.keepDays||30}일</b>`;
+  s+=` · 보관 <b>${keepDaysOf()}일</b>`;
   if(lastName)s+=`<br>🕒 최근 업로드: <b>${esc(lastName)}</b>`;
   el.innerHTML=s;
   const a=document.getElementById("gd-auto"); if(a)a.checked=!!cfg.auto;
   const c=document.getElementById("gd-clientid"); if(c&&!c.value)c.value=cfg.clientId||"";
-  const k=document.getElementById("gd-keepdays"); if(k)k.value=String(cfg.keepDays||30);
+  const k=document.getElementById("gd-keepdays"); if(k)k.value=String(keepDaysOf());
 }
-/* 복원 → 전체 로드 후 달력으로 안내 */
+/* ===== 백업 파일 검사·정규화(WORKLOG-BACKUP-SAFE) — 통째로 검사해 하나라도 어긋나면 기기를 바꾸지 않음. 결과는 새로 만든 객체(모르는 칸은 버림):
+   화면·인라인 이벤트에 들어가는 학번(숫자)·호실·ID·그림 키·날짜 키는 정해진 문자만, 숫자 칸은 숫자로 바꿔 저장, 그림은 data:image base64만(옛 판의 다른 형식은 복원 ①에서 JPEG로 바꿔 받음) ===== */
+const TOKEN_RE=/^[0-9A-Za-z가-힣][0-9A-Za-z가-힣._ -]{0,63}$/, HAK_RE=/^\d{1,10}$/;
+const IMG_RE=/^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/, IMG_MAX=8e6, IMG_DIM=6000; // 그대로 저장하는 그림 — 한 장 글자 수·가로세로 상한
+function imgValueOk(v){return typeof v==="string"&&v.length<=IMG_MAX&&IMG_RE.test(v);}
+/* 그림이 실제로 열리는지(디코딩)와 가로세로 상한 — 브라우저가 못 여는 값은 받지 않음 */
+function imgDecodes(src){return new Promise(res=>{const im=new Image();
+  im.onload=()=>res(im.naturalWidth>0&&im.naturalHeight>0&&im.naturalWidth<=IMG_DIM&&im.naturalHeight<=IMG_DIM);
+  im.onerror=()=>res(false); im.src=src;});}
+/* 백업에서 받는 그림 — 옛 판(v13)은 "data:image"로 시작하면 다른 형식(BMP·APNG 등)·큰 그림도 저장했다. 그런 백업도 복원되게, 위 모양이 아니면
+   브라우저가 열 수 있는 그림만 긴 변 IMG_OUT 안의 JPEG로 바꿔 받는다(바꾼 값은 위 모양) */
+const IMG_IN_MAX=4e7, IMG_IN_DIM=16000, IMG_OUT=1600;
+function imgRawOk(v){return typeof v==="string"&&v.length<=IMG_IN_MAX&&v.indexOf("data:image")===0;}
+function imgNorm(src){return new Promise(res=>{const im=new Image();
+  im.onload=()=>{const w=im.naturalWidth,h=im.naturalHeight;
+    if(!(w>0&&h>0&&w<=IMG_IN_DIM&&h<=IMG_IN_DIM))return res(null);
+    if(imgValueOk(src)&&w<=IMG_DIM&&h<=IMG_DIM)return res(src); // 그대로 받음
+    try{const k=Math.min(1,IMG_OUT/Math.max(w,h)), cv=document.createElement("canvas");
+      cv.width=Math.max(1,Math.round(w*k)); cv.height=Math.max(1,Math.round(h*k));
+      const g=cv.getContext("2d"); g.fillStyle="#fff"; g.fillRect(0,0,cv.width,cv.height); g.drawImage(im,0,0,cv.width,cv.height);
+      const out=cv.toDataURL("image/jpeg",0.85); res(imgValueOk(out)?out:null);}catch(e){res(null);}};
+  im.onerror=()=>res(null); im.src=src;});}
+/* 실제 달력 날짜인지(2026-02-30·13월 같은 날을 받지 않음) */
+function realDay(y,m,d){const t=new Date(Date.UTC(y,m-1,d)); return t.getUTCFullYear()===y&&t.getUTCMonth()===m-1&&t.getUTCDate()===d;}
+/* 빠진 칸(undefined)만 기본값으로 받고, 들어 있는 null·틀린 모양은 거부(앱은 귀가 명단 말고는 null을 쓰지 않음) */
+function chkBackup(d){
+  const stop=m=>{throw new Error(m);}, bad=w=>stop(`백업 형식이 맞지 않습니다(${w})`);
+  const isObj=v=>v!==null&&typeof v==="object"&&!Array.isArray(v), own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k), has=v=>v!==undefined;
+  const txt=(v,w)=>{if(v===undefined)return ""; if(typeof v==="number"&&Number.isFinite(v))return String(v); if(typeof v!=="string")bad(w); return v;};
+  const num=(v,w)=>{const n=typeof v==="number"?v:(typeof v==="string"&&v.trim()!=="")?+v:NaN; if(!Number.isFinite(n))bad(w); return n;};
+  const tok=(v,w,opt)=>{if(typeof v==="number"&&Number.isFinite(v))v=String(v); if(opt&&(v===undefined||v===""))return ""; if(typeof v!=="string"||!TOKEN_RE.test(v))bad(w); return v;};
+  const hak=(v,w)=>{if(typeof v==="number"&&Number.isInteger(v)&&v>=0)v=String(v); if(typeof v!=="string"||!HAK_RE.test(v))bad(w); return v;};
+  const day=(v,w)=>{if(typeof v!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(v)||!realDay(+v.slice(0,4),+v.slice(5,7),+v.slice(8)))bad(w); return v;};
+  const bool=(v,w)=>{if(v===undefined)return false; if(typeof v!=="boolean")bad(w); return v;};
+  const list=(v,w)=>{if(v===undefined)return []; if(!Array.isArray(v))bad(w); v.forEach(x=>{if(!isObj(x))bad(w);}); return v;};
+  const map=(v,w)=>{if(v===undefined)return {}; if(!isObj(v))bad(w); return v;};
+  const uniq=(a,w)=>{const s=new Set(); a.forEach(x=>{if(s.has(x))bad(w); s.add(x);});};
+  const opt=(x,r,fs,w)=>{fs.forEach(f=>{if(has(r[f]))x[f]=txt(r[f],w);}); if(has(r.ts))x.ts=num(r.ts,w+" 시각"); return x;};
+  try{
+    if(!isObj(d)||d._app!=="dormJournal")stop("관리일지 백업 파일이 아닙니다");
+    if(d._ver!==2)stop("지원하지 않는 백업 형식입니다");
+    const D=d.data; if(!isObj(D)||!isObj(D.contacts))stop("백업에 일지(data)가 없습니다");
+    const o={};
+    if(has(D.title))o.title=txt(D.title,"제목");
+    o.contacts={}; for(const k of Object.keys(D.contacts)){hak(k,"연락처 학번"); const c=D.contacts[k]; if(!isObj(c))bad("연락처");
+      const x={}; ["phone","phone2","phone3","note"].forEach(f=>{if(has(c[f]))x[f]=txt(c[f],"연락처");});
+      if(has(c.flag)){if(!["normal","interest","crisis"].includes(c.flag))bad("연락처 표시"); x.flag=c.flag;}
+      o.contacts[k]=x;}
+    o.demerits=list(D.demerits,"상벌점").map(r=>opt({id:tok(r.id,"상벌점 ID"),hak:hak(r.hak,"상벌점 학번"),
+      type:r.type==="merit"||r.type==="demerit"?r.type:bad("상벌점 종류"),name:txt(r.name,"상벌점"),pt:num(r.pt,"상벌점 점수"),date:day(r.date,"상벌점 날짜")},
+      r,["g","reason","by"],"상벌점"));
+    o.counsels=list(D.counsels,"상담").map(r=>opt({id:tok(r.id,"상담 ID"),hak:hak(r.hak,"상담 학번"),kind:txt(r.kind,"상담"),body:txt(r.body,"상담"),
+      date:day(r.date,"상담 날짜")},r,["by"],"상담"));
+    o.journal=list(D.journal,"근무일지").map(r=>opt({id:tok(r.id,"근무일지 ID"),kind:txt(r.kind,"근무일지"),body:txt(r.body,"근무일지"),
+      date:day(r.date,"근무일지 날짜")},r,["time","by"],"근무일지"));
+    uniq(o.demerits.map(r=>r.id),"상벌점 ID가 겹칩니다"); uniq(o.counsels.map(r=>r.id),"상담 ID가 겹칩니다"); uniq(o.journal.map(r=>r.id),"근무일지 ID가 겹칩니다");
+    const cats=(v,w)=>{if(!isObj(v))bad(w); const x={}; ["demerit","merit"].forEach(t=>{x[t]=list(v[t],w).map(c=>{
+      const y={g:txt(c.g,w),name:txt(c.name,w),pt:num(c.pt,w+" 점수")}; if(has(c.og))y.og=txt(c.og,w); if(has(c.ono))y.ono=num(c.ono,w); return y;});}); return x;};
+    if(has(D.cats))o.cats=cats(D.cats,"상벌점 항목");
+    if(has(D.catsPrev))o.catsPrev=cats(D.catsPrev,"이전 상벌점 항목");
+    o.settings={supervisor:txt(map(D.settings,"설정").supervisor,"설정")}; // 드라이브 연결 설정은 가져오지 않음 — 이 기기 것 그대로(결정 9)
+    o.homeleave=null; // 귀가 명단만 null이 정상(비운 상태)
+    if(D.homeleave!=null){const h=D.homeleave; if(!isObj(h))bad("귀가 명단"); const m={};
+      for(const k of Object.keys(map(h.map,"귀가 명단"))){hak(k,"귀가 학번"); const v=h.map[k];
+        if(v===true)m[k]=true; else if(isObj(v))m[k]={name:txt(v.name,"귀가 명단")}; else bad("귀가 명단");}
+      o.homeleave={date:txt(h.date,"귀가 명단"),source:txt(h.source,"귀가 명단"),sheet:txt(h.sheet,"귀가 명단"),map:m};}
+    o.acad={}; for(const k of Object.keys(map(D.acad,"학사 일정"))){if(!/^\d{2}-\d{2}$/.test(k)||!realDay(2000,+k.slice(0,2),+k.slice(3)))bad("학사 일정 날짜"); // 해마다 쓰는 월-일 — 윤년(2000)으로 확인해 02-29도 받음
+      const v=D.acad[k]; if(!Array.isArray(v))bad("학사 일정"); o.acad[k]=v.map(e=>txt(e,"학사 일정"));}
+    o.memos=list(D.memos,"메모").map(m=>{const x={id:tok(m.id,"메모 ID"),ts:num(m.ts,"메모 시각"),text:txt(m.text,"메모"),hasImg:bool(m.hasImg,"메모")};
+      if(has(m.img))x.img=tok(m.img,"메모 그림 키"); return x;});
+    uniq(o.memos.map(m=>m.id),"메모 ID가 겹칩니다"); uniq(o.memos.map(m=>String(memoImgKey(m))),"메모 그림 키가 겹칩니다");
+    o.todos={}; for(const k of Object.keys(map(D.todos,"할 일"))){day(k,"할 일 날짜"); const v=D.todos[k]; if(!Array.isArray(v))bad("할 일");
+      o.todos[k]=v.map(t=>{if(!isObj(t))bad("할 일"); return {id:tok(t.id,"할 일 ID"),text:txt(t.text,"할 일"),done:bool(t.done,"할 일"),notified:txt(t.notified,"할 일")};});
+      uniq(o.todos[k].map(t=>t.id),"할 일 ID가 겹칩니다");}
+    if(D._catFix1===true)o._catFix1=true; if(D._catFix2===true)o._catFix2=true;
+    let roster=null;
+    if(d.roster!=null){const r=d.roster; if(!isObj(r))bad("명단");
+      const rows=list(r.students,"명단").map(s=>{const g=num(s.grade,"명단 학년"); if(!Number.isInteger(g)||g<1||g>9)bad("명단 학년");
+        return {hak:hak(s.hak,"명단 학번"),name:txt(s.name,"명단 이름"),grade:g,room:tok(s.room,"명단 호실",true)};});
+      uniq(rows.map(s=>s.hak),"명단 학번이 겹칩니다");
+      const M=map(r.meta,"명단 정보"), meta={source:txt(M.source,"명단 정보")||"백업 명단",count:rows.length,when:txt(M.when,"명단 정보")}; // 빈 명단이어도 명단 정보는 검사
+      if(rows.length){rosterIndex(rows); roster={students:rows,meta};}} // 확정 전에 같은 색인 함수로 만들어 봄
+    // 사진·메모 그림 칸은 판 2 백업에 늘 있음 — 빠졌거나 null이면 거부(들어 있는 빈 묶음만 "없음"). 값은 모양만 보고, 실제로 열리는지·바꿔 받기는 복원 ①에서
+    if(!isObj(d.photos))bad("사진"); if(!isObj(d.memoImgs))bad("메모 그림");
+    const photos=[], PH=d.photos;
+    for(const k of Object.keys(PH)){hak(k,"사진 학번"); if(!imgRawOk(PH[k]))bad("사진 값"); photos.push([k,PH[k]]);}
+    const imgs=[], unref=[], IM=d.memoImgs, used=new Set();
+    for(const k of Object.keys(IM)){tok(k,"메모 그림 키"); if(!imgRawOk(IM[k]))bad("메모 그림 값");}
+    for(const m of o.memos){if(!m.hasImg)continue; const k=String(memoImgKey(m)); // 펜 표시인데 그림이 없으면 끔
+      if(own(IM,k)){imgs.push([k,IM[k]]); used.add(k);} else m.hasImg=false;}
+    for(const k of Object.keys(IM))if(!used.has(k))unref.push([k,IM[k]]); // 가리키지 않는 그림 — 열리는지만 확인하고 쓰지 않음
+    return {data:o,roster,photos,imgs,unref};
+  }catch(e){return {why:(e&&e.message)||"백업 형식이 맞지 않습니다"};}
+}
+
+/* ===== 복원 — 되돌리기 기록 + 한 트랜잭션(WORKLOG-BACKUP-SAFE) =====
+   ① 파일 검사·그림 디코딩·지금 수 세기·확인 ② 후보 문자열(새 세대 _rgen, 이 기기 드라이브 설정 유지) ③ meta에 기록(pending, 옛·새 문자열)
+   ④ localStorage를 새것으로(실패면 두 키를 지우고 옛것으로) ⑤ 사진·그림 지우고 쓰기 + 기록 committed를 한 트랜잭션(중단이면 ④를 되돌림).
+   기록은 다음 복원 때까지 남김(결정 10) — 켤 때마다 두 키의 세대가 목표(committed는 새것, pending은 옛것)와 같은지 보고, 다르면 목표를 다시 쓴다.
+   localStorage는 디스크에 늦게 남을 수 있어 비정상 종료로 옛 일지가 돌아와도 다음에 켤 때 맞춰진다(일지 저장마다 세대 _rgen이 함께 저장됨) */
+const SAME="기기 내용은 복원 전 그대로입니다";
+let lsFreed=false;
+function genOf(s){try{const o=JSON.parse(s);return o&&typeof o._rgen==="string"?o._rgen:"";}catch(e){return "";}}
+/* 키가 목표와 맞는지 — 목표 문자열이 없으면 키도 없어야, 있으면 키가 있고 세대가 같아야(없음과 세대 없음을 가름) */
+function lsAt(k,s,gen){const cur=localStorage.getItem(k); return s==null?cur==null:cur!=null&&genOf(cur)===gen;}
+function lsPut(k,v){if(v==null){localStorage.removeItem(k);return;}
+  try{localStorage.setItem(k,v);}catch(e){ // 공간이 모자라면 업무 공유가 받아 둔 목록(다시 받을 수 있음)을 비우고 한 번 더 — save()와 같음
+    const n=localStorage.length; if(!(window.Handover&&Handover.version===2&&typeof Handover.freeSpace==="function"&&Handover.freeSpace()))throw e;
+    if(localStorage.length<n)lsFreed=true; localStorage.setItem(k,v);}} // 키가 실제로 줄었을 때만 "비웠습니다"(freeSpace는 없던 키에도 참을 돌려줌)
+/* 두 키 쓰기 — clear면 먼저 두 키를 지워(줄어드는 값·없던 키도 그대로 맞고 공간도 비움) 씀. 실패면 false */
+function lsWrite(data,roster,clear){try{if(clear){localStorage.removeItem(DATA_KEY);localStorage.removeItem(ROSTER_KEY);} lsPut(DATA_KEY,data); lsPut(ROSTER_KEY,roster); return true;}catch(e){return false;}}
+function restoreRecOk(r){const s=v=>v===null||typeof v==="string";
+  return !!r&&typeof r==="object"&&(r.state==="pending"||r.state==="committed")&&typeof r.gen==="string"&&!!r.gen&&s(r.oldData)&&s(r.oldRoster)
+    &&typeof r.newData==="string"&&typeof r.newRoster==="string";}
+/* 켤 때 복원 기록 맞추기 — 두 키의 세대가 목표와 같으면 그대로(기록은 남김), 다르면 두 키를 지운 뒤 목표 문자열을 씀. 쓰기 실패면 false */
+function resolveRestore(r){
+  const c=r.state==="committed", data=c?r.newData:r.oldData, roster=c?r.newRoster:r.oldRoster;
+  if(lsAt(DATA_KEY,data,c?r.gen:genOf(data))&&lsAt(ROSTER_KEY,roster,c?r.gen:genOf(roster)))return true;
+  return lsWrite(data,roster,true);
+}
 function doRestore(ev){
   const f=ev.target.files[0]; if(!f)return;
+  if(noLocks){toast("이 브라우저는 창 겹침 보호가 없어 복원을 쓸 수 없습니다 — 크롬 최신판에서 해 주세요");ev.target.value="";return;}
   if(memoSaving){toast("메모를 저장하는 중입니다 — 끝난 뒤 다시 해 주세요");ev.target.value="";return;} // 메모 저장과 복원은 서로 막는다
-  if(!photoLock("복원")){ev.target.value="";return;} // 파일을 고른 때부터 끝까지 한 복원만 — 읽는 사이 다른 복원·사진 작업이 끼지 않게
+  if(!photoLock("복원")){ev.target.value="";return;} // 파일을 고른 때부터 끝까지 한 복원만 — 읽는 사이 다른 복원·사진 작업·백업이 끼지 않게
   const rd=new FileReader();
-  rd.onerror=rd.onabort=()=>{photoUnlock();toast("복원 실패: 파일을 확인하세요");ev.target.value="";};
-  rd.onload=async e=>{try{
-    const d=JSON.parse(e.target.result);
-    if(!d.data||!d.data.contacts){toast("올바른 백업 파일이 아닙니다");ev.target.value="";return;}
-    const np=d.photos?Object.keys(d.photos).length:0;
-    if(!confirm(`이 백업으로 복원할까요?\n학생 ${d.roster&&d.roster.students?d.roster.students.length:"?"}명 · 사진 ${np} · 현재 기기 내용은 대체됩니다.`)){ev.target.value="";return;}
-    DB=migrate(d.data);save();
-    if(d.roster&&d.roster.students&&d.roster.students.length){rosterMeta=d.roster.meta||rosterMeta;buildRoster(d.roster.students);
-      localStorage.setItem(ROSTER_KEY,JSON.stringify({students:STUDENTS,meta:rosterMeta}));}
-    // 사진·메모 그림 — 지우기·저장 결과를 모아 하나라도 실패하면 알림(WORKLOG-PHOTO-SAVE). 한 묶음으로 확정하기는 따로("백업·복원 안전")
-    const bad=[];
-    if(!await photoClear())bad.push("옛 사진 지우기 실패");
-    let pf=0; if(d.photos){for(const k in d.photos){if(!await photoSet(k,d.photos[k]))pf++;}}
-    if(pf)bad.push(`사진 ${pf}장 저장 실패`);
-    if(!await memoImgClear())bad.push("옛 메모 그림 지우기 실패");
-    let mf=0; const imgOk=new Set();
-    if(d.memoImgs){for(const k in d.memoImgs){if(await memoImgSet(k,d.memoImgs[k]))imgOk.add(k);else mf++;}}
-    if(mf)bad.push(`메모 그림 ${mf}장 저장 실패`);
-    // 그림이 저장되지 않은(실패·백업에 없음) 메모는 펜 표시를 끔 — 없는 그림을 있다고 보이지 않게
-    let fixed=false; for(const m of DB.memos||[]){if(m.hasImg&&!imgOk.has(String(m.id))){m.hasImg=false;fixed=true;}} if(fixed&&!save())bad.push("메모 펜 표시 저장 실패");
-    curGrade=1;renderTabs();render();renderRosterStatus();
-    closeOv("ov-data"); toast(bad.length?`복원했지만 ${bad.join("·")} — 태블릿 저장 공간을 확인하세요`:"복원 완료 — 달력에서 날짜를 선택하세요");
-    openJournal(); openCalendar();
-  }catch(err){toast("복원 실패: 파일을 확인하세요");}
-  finally{photoUnlock();}
-    ev.target.value="";};
+  rd.onerror=rd.onabort=()=>{photoUnlock();toast("복원 실패: 파일을 읽지 못했습니다 — "+SAME);ev.target.value="";};
+  rd.onload=async e=>{try{await restoreText(e.target.result);}
+    catch(err){if(!restoring)toast("복원 실패: 파일을 확인하세요 — "+SAME);} // ③ 전 예외 — ④·⑤의 실패는 restoreText가 되돌리고 알림
+    finally{if(!restoring)photoUnlock();ev.target.value="";}}; // 되돌리기 실패로 화면을 막았으면 잠금도 그대로(다시 열 때까지 백업·사진 작업 없음)
   try{rd.readAsText(f);}catch(e){rd.onerror();}
+}
+async function restoreText(text){
+  let d; try{d=JSON.parse(text);}catch(e){return toast("복원 실패: 백업 파일(JSON)이 아닙니다 — "+SAME);}
+  const c=chkBackup(d); if(c.why)return toast("복원 실패: "+c.why+" — "+SAME);
+  // 모든 그림(가리키지 않는 것도)이 실제로 열리는지 — 옛 판의 다른 형식·큰 그림은 JPEG로 바꿔 받고, 하나라도 못 열면 바꾸지 않음
+  const all=c.photos.concat(c.imgs,c.unref), broken=[];
+  for(let i=0;i<all.length;i++){const v=await imgNorm(all[i][1]); if(v==null)broken.push(all[i][0]); else all[i][1]=v; if(i%20===19)toast(`그림 확인 ${i+1}/${all.length}`);}
+  if(broken.length)return toast(`복원 실패: 열 수 없는 그림이 있습니다(${broken.slice(0,5).join(", ")}${broken.length>5?` 외 ${broken.length-5}개`:""}) — ${SAME}`);
+  const now=await idbCount(); if(!now)return toast("복원 실패: 사진 저장소를 읽지 못했습니다 — "+SAME);
+  if(!confirm(`이 백업으로 복원할까요?\n백업: 학생 ${c.roster?c.roster.students.length+"명":"(명단 없음 — 지금 명단 유지)"} · 사진 ${c.photos.length}장 · 메모 그림 ${c.imgs.length}장\n지금 기기의 일지와 사진 ${now.photos}장·메모 그림 ${now.memos}장은 백업 것으로 바뀝니다.`))return;
+  // 확인 직후부터 화면을 막고 일지 저장을 멈춤 — 후보·옛 문자열을 만들고 기록을 쓰는 동안 다른 저장(할 일 알림·드라이브 폴더·설정)이 끼지 않게
+  restoring=true; lsFreed=false; gate("restore");
+  const freed=()=>lsFreed?" · 업무 공유 받은 목록을 비웠습니다(다시 받음)":"";
+  let pre=[]; // 새 기기에서 먼저 써 둔 키 — ③까지 실패하면 지워 원래대로(없음) 돌림
+  const stop=why=>{ // ③까지의 실패 — 먼저 써 둔 키를 지운 것을 확인한 뒤에만 "그대로"
+    let back=true; try{pre.forEach(k=>localStorage.removeItem(k)); back=pre.every(k=>localStorage.getItem(k)==null);}catch(e){back=false;}
+    restoring=false; gate(); toast("복원 실패: "+why+" — "+(back?SAME:"새로 만든 빈 일지·명단을 지우지 못했습니다")+freed());};
+  let rec, newData, newRoster;
+  try{
+    // ② 후보 — 새 세대, 이 기기의 드라이브 연결 설정 그대로(결정 9)
+    const G=uid(), data=migrate(c.data); data._rgen=G;
+    const gdl=DB.settings&&DB.settings.gdrive; if(gdl)data.settings.gdrive=gdl;
+    const ro=c.roster||{students:STUDENTS,meta:rosterMeta};
+    newData=JSON.stringify(data); newRoster=JSON.stringify({students:ro.students,meta:ro.meta,_rgen:G});
+    // 키가 없으면(새 기기·기본 명단) 지금 화면 상태를 먼저 써 둠 — 되돌릴 목표가 늘 문자열이 되게(되돌린 뒤 이어 쓴 일지·명단이 다음에 켤 때 "목표와 다름"으로 지워지지 않게)
+    const curD=localStorage.getItem(DATA_KEY), curR=localStorage.getItem(ROSTER_KEY);
+    try{if(curD==null){pre.push(DATA_KEY); lsPut(DATA_KEY,JSON.stringify(DB));}
+      if(curR==null){pre.push(ROSTER_KEY); lsPut(ROSTER_KEY,JSON.stringify({students:STUDENTS,meta:rosterMeta,_rgen:rosterGen}));}}
+    catch(e){return stop("저장 공간이 모자랍니다");}
+    // ③ 되돌리기 기록 — 실패면 아무것도 바꾸지 않음
+    rec={state:"pending",gen:G,oldData:localStorage.getItem(DATA_KEY),oldRoster:localStorage.getItem(ROSTER_KEY),newData,newRoster};
+    if(!await idbTx(["meta"],tx=>tx.objectStore("meta").put(rec,"restore")))return stop(idbWhy());
+  }catch(e){return stop("파일을 확인하세요");}
+  const fail=why=>{ // ④·⑤ 실패 — 두 키를 지운 뒤 옛 문자열로. 되돌리기도 실패하면 화면을 막고(처음 원인·받은 목록 비움을 함께) 다음에 켤 때 기록으로 되돌림
+    if(!lsWrite(rec.oldData,rec.oldRoster,true)){gate("rollback","복원 실패 원인: "+why+freed());return;}
+    restoring=false; gate(); toast("복원 실패: "+why+" — "+SAME+freed());};
+  let ok=false;
+  try{
+    if(!lsWrite(newData,newRoster,true))return fail("저장 공간이 모자랍니다"); // 기록이 남았으므로 두 키를 먼저 지워 공간을 비우고 씀
+    ok=await idbTx(["photos","memos","meta"],tx=>{const P=tx.objectStore("photos"),M=tx.objectStore("memos"),X=tx.objectStore("meta");
+      P.clear(); M.clear(); c.photos.forEach(([k,v])=>P.put(v,k)); c.imgs.forEach(([k,v])=>M.put(v,k));
+      X.put(Object.assign({},rec,{state:"committed"}),"restore"); X.delete("orphans");}); // 그림을 통째로 바꾸므로 청소 표시도 처음부터
+  }catch(e){idbErr=(e&&e.name)||"Error"; ok=false;}
+  if(!ok)return fail(idbWhy());
+  try{DB=loadData(); loadRoster();}catch(e){gate("reread");return;} // 확정 뒤 읽기 예외 — 잠금·막힘 그대로, 다시 열면 기록으로 맞춰 읽음
+  restoring=false; gate(); // 다음에 켤 때와 같은 길로 읽음
+  try{curGrade=1;renderTabs();render();renderRosterStatus();closeOv("ov-data");closeOv("ov-todonotify");}catch(e){} // 확정 뒤 — 화면 오류가 실패 문구로 바뀌지 않게, 옛 일지로 띄운 할 일 알림은 닫음
+  toast("복원 완료 — 달력에서 날짜를 선택하세요"+freed());
+  try{openJournal(); openCalendar();}catch(e){}
+  try{checkTodoNotify();}catch(e){} // 확정된 일지로 할 일 알림을 다시 계산
 }
 
 /* 방배정 명단 */
@@ -2300,15 +2550,15 @@ function parseRoster(ev){const f=ev.target.files[0];if(!f)return;
 function applyRoster(){if(!pendingRoster)return;
   if(!photoLock("명단"))return; photoUnlock(); // 사진 가져오기·복원 중에는 명단을 바꾸지 않음(이 작업은 바로 끝나므로 확인만)
   if(!confirm(`방배정 명단을 교체할까요? (학생 ${pendingRoster.length}명)\n기존 연락처·사진·기록은 학번 기준으로 유지됩니다.`))return;
-  localStorage.setItem(ROSTER_KEY,JSON.stringify({students:pendingRoster,meta:pendingMeta}));
+  localStorage.setItem(ROSTER_KEY,JSON.stringify({students:pendingRoster,meta:pendingMeta,_rgen:rosterGen})); // 복원 세대는 그대로 이어 씀
   rosterMeta=pendingMeta;buildRoster(pendingRoster);pendingRoster=null;
   document.getElementById("roster-apply").style.display="none";document.getElementById("roster-preview").innerHTML="";
   curGrade=1;renderTabs();render();renderRosterStatus();toast("명단이 교체되었습니다");}
 
 /* 특이사항 파일 연동 (이름 매칭) */
 function importNotes(ev){const f=ev.target.files[0];if(!f)return;
-  const rd=new FileReader();
-  rd.onload=e=>{ if(/\.hwp$/i.test(f.name)) importNotesHwp(e.target.result,ev); else importNotesXlsx(e.target.result,ev); };
+  const rd=new FileReader(), db0=DB; // 고른 때의 일지 — 읽는 사이 복원이 끼면 적용하지 않음(아래 적용까지는 기다림 없이 이어짐)
+  rd.onload=e=>{ if(!importOk(db0,ev))return; if(/\.hwp$/i.test(f.name)) importNotesHwp(e.target.result,ev); else importNotesXlsx(e.target.result,ev); };
   rd.readAsArrayBuffer(f);}
 
 function importNotesXlsx(arrbuf,ev){
@@ -2427,8 +2677,8 @@ function importNotesHwp(arrbuf,ev){
 /* 당일 귀가/퇴사 명단 (귀가 시트 연동) */
 function importHomeleave(ev){const f=ev.target.files[0];if(!f)return;
   if(typeof XLSX==="undefined"){toast("엑셀 모듈 로딩 실패(인터넷 필요)");return;}
-  const rd=new FileReader();
-  rd.onload=e=>{try{
+  const rd=new FileReader(), db0=DB; // 고른 때의 일지 — 읽는 사이 복원이 끼면 적용하지 않음
+  rd.onload=e=>{if(!importOk(db0,ev))return; try{
     const wb=XLSX.read(new Uint8Array(e.target.result),{type:"array"});
     const T=v=>String(v==null?"":v).trim();
     const names=wb.SheetNames;
@@ -2500,8 +2750,8 @@ function renderLeaveStatus(){
 /* 비상연락망 불러오기 (학번 매칭) */
 function importContacts(ev){const f=ev.target.files[0];if(!f)return;
   if(typeof XLSX==="undefined"){toast("엑셀 모듈 로딩 실패(인터넷 필요)");return;}
-  const rd=new FileReader();
-  rd.onload=e=>{try{
+  const rd=new FileReader(), db0=DB; // 고른 때의 일지 — 읽는 사이 복원이 끼면 적용하지 않음
+  rd.onload=e=>{if(!importOk(db0,ev))return; try{
     const wb=XLSX.read(new Uint8Array(e.target.result),{type:"array"});
     const T=v=>String(v==null?"":v).trim();
     let applied=0,dropped=0;
@@ -2556,7 +2806,7 @@ function importPhotoPack(ev){const f=ev.target.files[0];if(!f)return;
     const keys=Object.keys(pack); let n=0,skip=0,fail=0;
     for(const hak of keys){
       const v=pack[hak];
-      if(byHak[hak] && typeof v==="string" && v.indexOf("data:image")===0){ if(await photoSet(hak,v))n++; else fail++; }
+      if(byHak[hak] && imgValueOk(v) && await imgDecodes(v)){ if(await photoSet(hak,v))n++; else fail++; } // 복원과 같은 그림 검사(WORKLOG-BACKUP-SAFE)
       else skip++;
       if((n+skip+fail)%40===0)prog.textContent=`등록 중... ${n}명${saveFailNote(fail)}`;
     }
@@ -2707,14 +2957,10 @@ function exportXlsx(){
 }
 
 
-/* ===== 시작 ===== */
-loadRoster();
-render();
-setTimeout(checkTodoNotify, 800);
-try{if(window.Handover&&Handover.version===2)Handover.start();}catch(e){}
-// 앱 켤 때 자동 드라이브 백업 (인터넷·이전 인증 있을 때만 조용히)
+/* ===== 시작 — 한 창만, 켤 때 정리가 무엇보다 먼저(WORKLOG-BACKUP-SAFE) ===== */
+// 앱 켤 때 자동 드라이브 백업 (인터넷·이전 인증 있을 때만 조용히) — 켤 때 정리가 끝난 뒤에만
 // 구글 모듈이 준비되는 즉시(0.1초 간격 확인, 시작 기준 10초 마감) 백업 — 앱이 뜬 직후 한 번 깜빡이고 끝나게(예전 1.5초 기다림 없앰, 2026-11-04)
-(function autoDriveBackup(){
+function autoDriveBackup(){
   const cfg=(DB.settings&&DB.settings.gdrive)||{};
   if(!cfg.auto||!cfg.clientId)return;
   const end=Date.now()+10000; // 시작 기준 10초 마감 — 지나면(타이머가 늦어져도) 이번에는 자동 백업을 하지 않는다
@@ -2722,7 +2968,74 @@ try{if(window.Handover&&Handover.version===2)Handover.start();}catch(e){}
     if(Date.now()>end){ clearInterval(t); return; }
     if(gisReady()){clearInterval(t); driveBackupNow(false);}
   },100);
-})();
+}
+/* 안내 화면 — 여는 중·다른 창·켤 때 정리 실패·복원 중. 인자가 없으면 걷음 */
+const GATE={open:["관리일지를 여는 중…"],
+  other:["관리일지가 다른 창(크롬 탭이나 설치한 앱)에서 열려 있습니다.\n그 창을 닫으면 여기서 열립니다."],
+  idb:["사진 저장소를 열 수 없습니다.","다시 시도",()=>boot()],
+  read:["관리일지 저장소를 읽지 못했습니다.","다시 시도",()=>boot()],
+  nospace:["복원을 되돌리는 중 저장 공간이 모자랍니다.","다시 시도",()=>boot()],
+  finish:["복원을 마무리하는 중 저장 공간이 모자랍니다.","다시 시도",()=>boot()],
+  restore:["복원 중 — 잠시 기다려 주세요"],
+  rollback:["복원을 되돌리지 못했습니다(저장 공간).\n앱을 다시 열면 복원 전으로 되돌립니다.","다시 열기",()=>location.reload()],
+  reread:["복원은 끝났지만 일지를 다시 읽지 못했습니다.\n앱을 다시 열어 주세요.","다시 열기",()=>location.reload()]};
+/* extra — 안내 아래 한 줄 더(처음 실패 원인·업무 공유 받은 목록을 비웠는지). 안내가 떠 있는 동안 아래 화면은 inert — 키보드(Tab·Enter)로도 누르지 못함 */
+function gate(kind,extra){const g=document.getElementById("app-gate");
+  if(document.body)for(const el of document.body.children)if(el!==g)el.inert=!!kind;
+  if(!kind){g.classList.remove("show");return;}
+  const [msg,btn,fn]=GATE[kind], b=document.getElementById("ag-btn");
+  document.getElementById("ag-msg").textContent=msg+(extra?"\n"+extra:""); b.style.display=btn?"":"none"; b.textContent=btn||""; b.onclick=fn||null;
+  g.classList.add("show");}
+let noLocks=false, booting=false;
+/* 켤 때 메모 그림 청소(결정 10 "늦게 지우기") — 디스크의 일지를 새로 읽어 파싱·메모 배열 확인이 모두 될 때만. 어느 메모도 가리키지 않는 그림은
+   처음 본 때를 meta "orphans"에 적고, 24시간 넘게 계속 안 쓰일 때만 지운다 — localStorage가 디스크에 늦게 남아 비정상 종료로 옛 참조가 돌아와도
+   그 그림은 남아 있게. 다시 쓰이는 그림의 표시는 지우고, 시계가 거꾸로 가면 처음부터 다시 센다. 지우기·표시는 한 strict 트랜잭션(모르는 모양이면 아무것도 안 함) */
+const ORPHAN_MS=864e5;
+async function sweepMemoImgs(){
+  let d; try{d=JSON.parse(localStorage.getItem(DATA_KEY));}catch(e){return;}
+  if(!d||typeof d!=="object"||!Array.isArray(d.memos))return;
+  const keep=new Set(); for(const m of d.memos){if(!m||typeof m!=="object"||m.id==null)return; keep.add(String(memoImgKey(m)));}
+  const keys=await memoImgKeys(); if(!keys)return;
+  const marks=await idbGet("meta","orphans"); if(marks===undefined)return;
+  const old=marks&&typeof marks==="object"?marks:{}, now=Date.now(), next=Object.create(null), del=[];
+  for(const k of keys){const s=String(k); if(keep.has(s))continue;
+    const t=Object.prototype.hasOwnProperty.call(old,s)?old[s]:null, seen=typeof t==="number"&&t<=now; // 미래 시각(시계가 거꾸로)은 처음 본 것으로
+    if(seen&&now-t>=ORPHAN_MS)del.push(k); else next[s]=seen?t:now;}
+  if(!del.length&&!Object.keys(next).length&&!Object.keys(old).length)return;
+  await idbTx(["memos","meta"],tx=>{const M=tx.objectStore("memos"); del.forEach(k=>M.delete(k)); tx.objectStore("meta").put(next,"orphans");});
+}
+async function boot(){if(booting||appReady)return; booting=true;
+  try{
+    gate("open");
+    const rec=await idbGet("meta","restore"); // 끊긴 복원이 있는지 — 확인할 수 없으면 시작하지 않음(결정 7)
+    if(rec===undefined)return gate("idb");
+    lsFreed=false;
+    const freedNote=()=>lsFreed?"업무 공유 받은 목록을 비웠습니다(다시 받음)":"";
+    try{
+      // 복원 기록은 다음 복원 때까지 남김(결정 10) — 켤 때마다 두 키를 목표 세대와 맞춤
+      if(rec&&restoreRecOk(rec)){if(!resolveRestore(rec))return gate(rec.state==="committed"?"finish":"nospace",freedNote());}
+      else if(rec)idbTx(["meta"],tx=>tx.objectStore("meta").delete("restore")); // 모르는 모양의 기록 — 쓰지 않고 지움
+      DB=loadData(); loadRoster(); // 정리가 끝난 뒤에야 일지·명단을 읽음
+    }catch(e){return gate("read");} // 읽기 예외 — 기록은 그대로 두고 [다시 시도]
+    if(!noLocks)try{await sweepMemoImgs();}catch(e){} // 창 겹침 보호가 없는 브라우저는 청소하지 않음, 청소 실패는 시작을 막지 않음(다음에 다시)
+    appReady=true; gate();
+    render(); setTimeout(checkTodoNotify, 800);
+    if(lsFreed)toast("복원을 마무리하며 "+freedNote());
+    try{if(window.Handover&&Handover.version===2)Handover.start();}catch(e){}
+    autoDriveBackup();
+  }finally{booting=false;}
+}
+/* 한 창만(결정 6) — Web Locks 단독 잠금을 창이 살아 있는 동안 쥔다. 바로 못 잡으면 안내만 보이고, 다른 창이 닫혀 잠금을 받으면 그때 시작 */
+function appStart(){
+  const L=navigator.locks;
+  if(!L||typeof L.request!=="function"){noLocks=true;boot();return;}
+  let got=false; const hold=()=>{got=true;boot();return new Promise(()=>{});};
+  L.request("worklog-han-app",{ifAvailable:true},lk=>{
+    if(lk)return hold();
+    gate("other"); L.request("worklog-han-app",hold).catch(()=>{});
+  }).catch(()=>{if(!got){noLocks=true;boot();}}); // 잠금을 쓸 수 없는 환경 — 지금처럼 열되 복원·청소는 하지 않음
+}
+appStart();
 </script>
 <!-- dorm-install-banner:start -->
 <script>
