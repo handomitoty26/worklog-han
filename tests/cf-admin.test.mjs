@@ -7,7 +7,8 @@ import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseCsv, readTab, staffRows, phraseRows, catList, oldLive, oldMaxNo, hideCodes, codeFileName, codeFileText, serverOk, remoteOk, localOk, syncedPath, jobOk, toCmd } from "../cf-server/admin-lib.mjs";
+import { parseCsv, readTab, staffRows, phraseRows, catList, oldLive, oldMaxNo, hideCodes, codeFileName, codeFileText, serverOk, remoteOk, localOk, syncedPath, jobOk, toCmd, tailEvents, tailRun } from "../cf-server/admin-lib.mjs";
+import { runJob } from "../cf-server/run-job.mjs";
 import { boot, post, makeBoard, ADMIN } from "./cf-fake.mjs";
 
 const TOOL = fileURLToPath(new URL("../cf-server/admin.mjs", import.meta.url));
@@ -76,6 +77,104 @@ test("ego lite 작업 성공 — 종료 코드 0이고 줄 첫머리 RESULT done
   assert.equal(jobOk(0, "RESULT doneX"), false);
   assert.equal(jobOk(0, ""), false);
   assert.equal(jobOk(0, undefined), false);
+  // ego-browser는 결과를 표준 오류로 냄 — admin.mjs가 합쳐 넘기는 모양(앞이 빈 표준 출력)
+  assert.equal(jobOk(0, "\nRESULT done — 명단 10명\r\n[5 \"업무 공유 명단 옮기기 1\" closed]\r\n"), true);
+  assert.equal(jobOk(0, "RESULT clear — 0건\r\n"), true);
+  // RESULT 줄이 둘이면(어느 쪽이 마지막인지 합친 순서로는 모름) 성공으로 보지 않음 — 모양이 틀린 RESULT 줄도 개수에 넣음
+  assert.equal(jobOk(0, "RESULT done — 1\nRESULT import-failed — 2"), false);
+  assert.equal(jobOk(0, "RESULT done — 1\nRESULT done — 2"), false);
+  assert.equal(jobOk(0, "RESULT done — 1\nRESULT "), false);
+  assert.equal(jobOk(0, "RESULT done — 1\nRESULT  partly"), false);
+  assert.equal(jobOk(0, "RESULT done — 1\nRESULT"), false);
+  assert.equal(jobOk(0, "RESULT done"), true);
+  assert.equal(jobOk(0, "RESULT  done"), false);
+});
+
+test("wrangler tail json 기록 읽기 — 실제 줄바꿈의 '{'·'}' 줄로 나눔, 읽지 못한 틀은 bad, 끝나지 않은 틀은 다 읽은 뒤에만 bad", () => {
+  const ev = (method, cpu, msg = "a}\nb") => JSON.stringify({ wallTime: 3, cpuTime: cpu, outcome: "ok", logs: [{ message: [msg, "{"] }], event: { request: { url: "https://x/", method }, response: { status: 200 } } }, null, 2);
+  const m = r => r.events.map(e => e.event.request.method + e.cpuTime);
+  const full = ev("GET", 0) + "\n" + ev("POST", 4) + "\n" + ev("POST", 12) + "\n";
+  assert.deepEqual(m(tailEvents(full)), ["GET0", "POST4", "POST12"]);
+  assert.equal(tailEvents(full).bad, 0);
+  assert.deepEqual(m(tailEvents(full.replace(/\n/g, "\r\n"))), ["GET0", "POST4", "POST12"]);
+  // 문자열 안 U+2028·U+2029(JSON.stringify가 그대로 둠)로 둘러싸인 "}" — 줄 경계로 보지 않음
+  const ls = ev("POST", 5, "a } b");
+  assert.ok(ls.includes(" } "));
+  assert.deepEqual(m(tailEvents(ls + "\n" + ev("POST", 6) + "\n")), ["POST5", "POST6"]);
+  assert.equal(tailEvents(ls + "\n").bad, 0);
+  // 틀 밖의 '{' 든 경고 줄은 무시, 뒤 기록은 살림
+  assert.deepEqual(tailEvents("경고 {세부 정보}\n" + ev("POST", 4) + "\n"), { events: [JSON.parse(ev("POST", 4))], bad: 0 });
+  // 끊긴 틀 다음에 새 틀이 시작되면 끊긴 것은 bad, 새 것은 읽음
+  assert.deepEqual(m(tailEvents("{\n  \"x\": [\n" + ev("POST", 4) + "\n")), ["POST4"]);
+  assert.equal(tailEvents("{\n  \"x\": [\n" + ev("POST", 4) + "\n").bad, 1);
+  // 틀 모양인데 JSON이 아니면 bad
+  assert.deepEqual(tailEvents("{\n  나쁜 기록\n}\n"), { events: [], bad: 1 });
+  // 아직 다 오지 않은 마지막 틀 — "}"를 붙이면 JSON이 되는 조각도 읽지 않음, 다 읽은 뒤(final)면 bad
+  const third = ev("POST", 7), cut = third.slice(0, third.lastIndexOf("}"));
+  assert.deepEqual(tailEvents(ev("POST", 4) + "\n" + cut), { events: [JSON.parse(ev("POST", 4))], bad: 0 });
+  assert.deepEqual(tailEvents(ev("POST", 4) + "\n" + cut, true), { events: [JSON.parse(ev("POST", 4))], bad: 1 });
+  assert.deepEqual(tailEvents(ev("POST", 4) + "\n" + third.slice(0, third.indexOf('"event"')), true).bad, 1);
+  assert.deepEqual(tailEvents(ev("POST", 4)), { events: [JSON.parse(ev("POST", 4))], bad: 0 });
+  // 빈 것
+  assert.deepEqual(tailEvents(""), { events: [], bad: 0 });
+  assert.deepEqual(tailEvents(undefined, true), { events: [], bad: 0 });
+  assert.deepEqual(tailEvents("경고 문장\n}\n"), { events: [], bad: 0 });
+});
+
+test("tail 기록에서 이번 점검만 — 바깥은 같은 배포·같은 run 표식, 안쪽(Board)은 이번 바깥 POST와 같은 접속 주소·시간 안, 따로 셈", () => {
+  const B = "https://worklog-share.abc.workers.dev", RUN = "r1";
+  const W = (method, run, cpu, { ip = "1.2.3.4", origin = B, path = "/" } = {}) => ({ executionModel: "stateless", cpuTime: cpu, eventTimestamp: 1000,
+    event: { request: { url: `${origin}${path}${run ? "?run=" + run : ""}`, method, headers: { "cf-connecting-ip": ip } } } });
+  const D = (cpu, { ip = "1.2.3.4", ts = 1100, method = "POST" } = {}) => ({ executionModel: "durableObject", cpuTime: cpu, eventTimestamp: ts,
+    event: { request: { url: "https://board/", method, headers: { "x-share-ip": ip } } } });
+  const evs = [
+    W("GET", RUN, 0), W("POST", RUN, 1), W("POST", RUN, 3, { path: "/admin" }),
+    W("POST", "r2", 50, { ip: "9.9.9.9" }), W("POST", RUN, 60, { origin: "https://worklog-share.other.workers.dev" }), W("POST", null, 70), W("GET", "r2", 0),
+    D(4), D(20, { ip: "9.9.9.9" }), D(6, { ts: 5000 }), D(7, { method: "GET" }),
+    { executionModel: "durableObject", cpuTime: 9, eventTimestamp: 1100, event: { scheduledTime: 1 } }, { cpuTime: 2 }, null,
+    // Board 기록이 배포 주소·표식을 달고 와도 바깥 요청으로 세지 않음(안쪽은 x-share-ip가 없으면 안쪽으로도 안 셈)
+    { ...W("POST", RUN, 80), executionModel: "durableObject" }
+  ];
+  assert.deepEqual(tailRun(evs, { base: B, run: RUN, from: 0, to: 2000 }), { probes: 1, posts: 2, worker: [1, 3], boardN: 1, board: [4] });
+  // 다른 실행·다른 배포의 GET만 있으면 연결 확인이 안 됨
+  assert.equal(tailRun([W("GET", "r2", 0), W("GET", RUN, 0, { origin: "https://worklog-share.other.workers.dev" })], { base: B, run: RUN, from: 0, to: 2000 }).probes, 0);
+  // 이번 바깥 POST가 없으면 안쪽도 셈하지 않음(접속 주소를 모름)
+  assert.deepEqual(tailRun([W("GET", RUN, 0), D(4)], { base: B, run: RUN, from: 0, to: 2000 }), { probes: 1, posts: 0, worker: [], boardN: 0, board: [] });
+  // 계산 시간 칸이 없거나 숫자가 아니면 기록 수에만
+  const noCpu = W("POST", RUN, undefined), strCpu = W("POST", RUN, "5");
+  assert.deepEqual(tailRun([noCpu, strCpu, D(undefined)], { base: B, run: RUN, from: 0, to: 2000 }), { probes: 0, posts: 2, worker: [], boardN: 1, board: [] });
+});
+
+test("ego 작업 띄우기 — 두 출력을 상한 없이 그대로 흘리고 RESULT 줄은 둘 다에서 모음, 종료 코드·띄우기 실패", async () => {
+  const sink = () => { const s = { n: 0, text: "", write(c) { s.n += c.length; if (s.text.length < 1000) s.text += c; return true; } }; return s; };
+  const job = async (code, o = sink(), e = sink()) => ({ ...(await runJob(process.execPath, ["-e", code], o, e)), o, e });
+  // 표준 출력 1.5MB(spawnSync 기본 상한 1MiB 넘음)와 표준 오류의 RESULT
+  let r = await job("process.stdout.write('a'.repeat(1500000)); process.stderr.write('진행\\nRESULT done — 명단 1명\\r\\n')");
+  assert.equal(r.status, 0);
+  assert.deepEqual(r.results, ["RESULT done — 명단 1명"]);
+  assert.equal(r.o.n, 1500000);
+  assert.ok(r.e.text.includes("RESULT done — 명단 1명"));
+  assert.equal(jobOk(r.status, r.results.join("\n")), true);
+  // 종료 코드가 0이 아니면 실패
+  r = await job("process.stderr.write('RESULT done — 1\\n'); process.exitCode = 3");
+  assert.equal(r.status, 3);
+  assert.equal(jobOk(r.status, r.results.join("\n")), false);
+  // 줄바꿈 없이 끝난 RESULT 줄, 두 출력에 하나씩이면 둘
+  r = await job("process.stdout.write('RESULT clear — 0건')");
+  assert.deepEqual(r.results, ["RESULT clear — 0건"]);
+  r = await job("process.stdout.write('RESULT done — 1\\n'); process.stderr.write('RESULT old-live — 2\\n')");
+  assert.equal(r.results.length, 2);
+  assert.equal(jobOk(r.status, r.results.join("\n")), false);
+  // 줄바꿈 없는 긴 출력 뒤의 RESULT 줄, RESULT로 시작하는 아주 긴 줄
+  r = await job("process.stderr.write('x'.repeat(200000) + '\\nRESULT done — 2\\n')");
+  assert.deepEqual(r.results, ["RESULT done — 2"]);
+  r = await job("process.stderr.write('RESULT done ' + 'y'.repeat(200000))");
+  assert.equal(r.results.length, 1);
+  assert.ok(r.results[0].startsWith("RESULT done"));
+  assert.equal(r.e.n, 200012);
+  // 띄우지 못함
+  r = await runJob(join(tmpdir(), "없는-실행-파일-" + process.pid), [], sink(), sink());
+  assert.equal(r.status, null);
 });
 
 test("코드 감추기·새 코드 파일·서버 주소·명령줄", () => {

@@ -10,6 +10,7 @@ import { homedir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { toCmd, hideCodes, codeFileName, codeFileText, serverOk, remoteOk, syncedPath, jobOk } from "./admin-lib.mjs";
+import { runJob } from "./run-job.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.WORKLOG_SHARE_HOME || join(homedir(), ".worklog-share");
@@ -106,9 +107,9 @@ async function run(args) {
     // ego lite 안에서 도는 스크립트 — 인수에는 파일 경로와 숫자만(코드·열쇠 없음). 성공은 RESULT 줄로 가림(ego-browser 종료 코드는 스크립트 결과가 아님)
     const home = HOME.replace(/\\/g, "/"), mod = pathToFileURL(resolve(HERE, "import-sheet.mjs")).href;
     if (/['"]/.test(home + mod)) { console.log("설정 폴더 경로에 따옴표가 있어 실행하지 않습니다"); return 2; }
-    const r = spawnSync("ego-browser", ["nodejs", "-e", `globalThis.SHARE_HOME='${home}';globalThis.SHARE_JOB=${JSON.stringify(job)};await import('${mod}')`], { stdio: ["inherit", "pipe", "inherit"], encoding: "utf8", windowsHide: true });
-    process.stdout.write(r.stdout || "");
-    return jobOk(r.status, r.stdout) ? 0 : 1;
+    // ego-browser는 스크립트 출력을 표준 오류로 내보낸다(12-17 실측) — 두 출력을 그대로 흘려 보내고 RESULT 줄은 둘 다에서 받음(run-job.mjs)
+    const r = await runJob("ego-browser", ["nodejs", "-e", `globalThis.SHARE_HOME='${home}';globalThis.SHARE_JOB=${JSON.stringify(job)};await import('${mod}')`]);
+    return jobOk(r.status, r.results.join("\n")) ? 0 : 1;
   }
 
   let rd = null;

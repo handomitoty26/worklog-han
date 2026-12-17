@@ -92,9 +92,51 @@ export function codeFileText(items, now) {
 // 서버 주소 — 배포한 Worker 주소이거나 이 PC의 시험 서버. 실제 명단 가져오기·원격 점검은 배포한 Worker 주소만(감사 지적 6·7)
 export function remoteOk(u) { return typeof u === "string" && /^https:\/\/worklog-share\.[a-z0-9-]+\.workers\.dev$/.test(u); }
 export function localOk(u) { return typeof u === "string" && /^http:\/\/(127\.0\.0\.1|localhost):\d{2,5}$/.test(u); }
-// ego lite 안 스크립트의 성공 — 종료 코드 0이고 줄 첫머리에 RESULT done 또는 RESULT clear(ego-browser 종료 코드는 스크립트 결과가 아님)
-export function jobOk(status, out) { return status === 0 && /^RESULT (done|clear)\b/m.test(out || ""); }
+// ego lite 안 스크립트의 성공 — 종료 코드 0이고 줄 첫머리가 RESULT인 줄이 정확히 하나, 그것이 "RESULT done"·"RESULT clear"(뒤는 빈칸 또는 끝)
+// (ego-browser 종료 코드는 스크립트 결과가 아님). ego-browser는 스크립트 출력을 표준 오류로 내보내므로(12-17 실측) 두 출력의 RESULT 줄을 함께 받는다 —
+// 합친 순서는 믿지 않고, 모양이 틀린 RESULT 줄(잘림·빈칸 둘)도 개수에 넣어 하나일 때만 믿는다
+export function jobOk(status, out) {
+  const res = String(out || "").match(/^RESULT.*$/gm) || [];
+  return status === 0 && res.length === 1 && /^RESULT (done|clear)(\s|$)/.test(res[0]);
+}
 export function serverOk(u) { return remoteOk(u) || localOk(u); }
+
+// wrangler tail --format json 기록 — 들여쓴 JSON 객체가 줄바꿈으로 이어진 것(4.173.1 실측). 실제 줄바꿈(LF, 앞의 CR은 뗌)으로만 줄을 나눈다
+// (정규식 m은 문자열 안 U+2028·U+2029도 줄 경계로 봄). 줄 전체가 "{"이면 객체 시작, "}"이면 끝 — 문자열 안 줄바꿈은 \n으로 이스케이프되고
+// 안쪽 괄호는 들여 쓰므로 그런 줄은 최상위뿐이다. 틀 밖의 줄(경고 등)은 무시하고, 읽지 못한 틀은 bad로 센다.
+// final(tail을 닫고 다 읽은 뒤)이면 끝나지 않은 마지막 틀도 bad, 아니면 아직 오는 중이라 셈하지 않는다
+export function tailEvents(text, final = false) {
+  const events = [];
+  let bad = 0, buf = null;
+  for (const line of String(text || "").split("\n")) {
+    const l = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (l === "{") { if (buf) bad++; buf = [l]; continue; }
+    if (!buf) continue;
+    buf.push(l);
+    if (l === "}") {
+      try { events.push(JSON.parse(buf.join("\n"))); } catch { bad++; }
+      buf = null;
+    }
+  }
+  if (buf && final) bad++;
+  return { events, bad };
+}
+// 이번 점검 실행의 기록만 — 바깥 요청(Worker)은 주소의 실행 표식(run)이 같은 것, 안쪽(Board, Durable Object)은 표식이 넘어가지 않으므로
+// 이번 실행의 바깥 POST와 같은 접속 주소(앞문이 넘기는 x-share-ip = 바깥 cf-connecting-ip)이고 시각이 [from, to] 안인 POST.
+// 한 바깥 요청이 Board를 부르면 기록이 둘이라(12-17 실측) 따로 센다. GET(연결 확인)은 probes로만
+export function tailRun(events, { base, run, from, to }) {
+  const origin = new URL(base).origin;
+  const req = e => (e && e.event && e.event.request && typeof e.event.request.url === "string" ? e.event.request : null);
+  const head = (e, k) => { const h = req(e).headers; return h && typeof h[k] === "string" ? h[k] : ""; };
+  const mine = e => { try { const u = new URL(req(e).url); return u.origin === origin && u.searchParams.get("run") === run; } catch { return false; } };
+  const outer = events.filter(e => req(e) && e.executionModel !== "durableObject" && mine(e));
+  const posts = outer.filter(e => req(e).method === "POST");
+  const ips = new Set(posts.map(e => head(e, "cf-connecting-ip")).filter(Boolean));
+  const inner = events.filter(e => req(e) && e.executionModel === "durableObject" && req(e).method === "POST" && ips.has(head(e, "x-share-ip"))
+    && Number.isFinite(e.eventTimestamp) && e.eventTimestamp >= from && e.eventTimestamp <= to);
+  const cpu = list => list.filter(e => Number.isFinite(e.cpuTime)).map(e => e.cpuTime);
+  return { probes: outer.filter(e => req(e).method === "GET").length, posts: posts.length, worker: cpu(posts), boardN: inner.length, board: cpu(inner) };
+}
 
 // 동기화 폴더(OneDrive) 안인지 — 새 코드 파일은 동기화되지 않는 설정 폴더에만(감사 지적 9)
 export function syncedPath(p, env) {

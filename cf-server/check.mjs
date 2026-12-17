@@ -12,7 +12,7 @@
 // 요청마다 서버가 답한 행 수(x-share-cost)의 최댓값을 관문 비용(COST)과 대조하고, R2 작업 수는 관리 상태(달마다 장부)의 차이로 적는다(지적 45).
 // 정식 팀원의 살아 있는 글이 있는 서버(사용 중)에는 돌지 않는다. 글·파일 번호는 보내기 전에 정리 목록에 적고(응답을 잃어도 정리),
 // 끝나면(중간에 실패해도) 작성자가 취소하고 다시 조회해 남은 시험 글이 없는지 보고, 올린 시험 파일을 지우고, 시험 사감을 중지한다.
-import { readFileSync } from "node:fs";
+import { readFileSync, openSync, closeSync, unlinkSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import http from "node:http";
@@ -21,7 +21,7 @@ import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HO, sidSort } from "./src/rules.mjs";
-import { localOk, remoteOk } from "./admin-lib.mjs";
+import { localOk, remoteOk, tailEvents, tailRun } from "./admin-lib.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.WORKLOG_SHARE_HOME || join(homedir(), ".worklog-share");
@@ -58,9 +58,17 @@ const made = { staff: [], posts: [], files: [] };
 // 요청 종류마다 서버가 답한 행 수의 최댓값 [읽기, 쓰기, 요청 수]
 const cost = {};
 const today = kst(Date.now()).slice(0, 10);
+// 이번 실행 표식 — 모든 요청 주소에 ?run=을 붙여 tail 기록에서 이번 실행만 고른다(서버 앞문은 경로만 보므로 동작은 같음)
+const RUN = alnum(12);
+const at = p => `${BASE}${p}?run=${RUN}`;
+// tail 연결을 확인한 뒤 시작한 POST 중 응답(상태 줄)을 받은 수 — 이번 실행의 POST 기록이 이보다 적으면 tail이 빠뜨린 것
+let tailOn = false, responded = 0;
+const mark = () => { const on = tailOn; return () => { if (on) responded++; }; };
 
 async function admin(cmd) {
-  const r = await fetch(BASE + "/admin", { method: "POST", headers: { authorization: "Bearer " + ADMIN, "content-type": "application/json" }, body: JSON.stringify(cmd), redirect: "error", signal: AbortSignal.timeout(60000) });
+  const done = mark();
+  const r = await fetch(at("/admin"), { method: "POST", headers: { authorization: "Bearer " + ADMIN, "content-type": "application/json" }, body: JSON.stringify(cmd), redirect: "error", signal: AbortSignal.timeout(60000) });
+  done();
   return JSON.parse(await r.text());
 }
 function track(op, h) {
@@ -76,9 +84,10 @@ const headOf = (who, op, data, headOver) => Buffer.from(JSON.stringify({ proto: 
 async function send(who, op, data, parts, headOver, wait = 60000) {
   const head = headOf(who, op, data, headOver);
   const body = parts ? Buffer.concat([head, Buffer.from("\n"), ...parts]) : head;
-  const t = performance.now();
+  const t = performance.now(), done = mark();
   try {
-    const r = await fetch(BASE + "/", { method: "POST", headers: { "content-type": "text/plain;charset=utf-8" }, body, redirect: "error", signal: AbortSignal.timeout(wait) });
+    const r = await fetch(at("/"), { method: "POST", headers: { "content-type": "text/plain;charset=utf-8" }, body, redirect: "error", signal: AbortSignal.timeout(wait) });
+    done();
     track(op, r.headers.get("x-share-cost"));
     const type = r.headers.get("content-type") || "";
     if (type.startsWith("application/octet-stream")) {
@@ -94,10 +103,11 @@ async function send(who, op, data, parts, headOver, wait = 60000) {
 // 응답을 잃은 요청 — 머리글(상태 줄)까지만 받고 연결을 끊음(본문은 읽지 않음). 서버는 이미 처리를 끝냈을 수 있다
 function sendLost(who, op, data, parts) {
   const body = Buffer.concat([headOf(who, op, data), Buffer.from("\n"), ...parts]);
-  const u = new URL(BASE + "/"), mod = u.protocol === "https:" ? https : http;
-  const t = performance.now();
+  const u = new URL(at("/")), mod = u.protocol === "https:" ? https : http;
+  const t = performance.now(), done = mark();
   return new Promise(res => {
     const q = mod.request(u, { method: "POST", headers: { "content-type": "text/plain;charset=utf-8", "content-length": String(body.length) } }, r => {
+      done();
       res({ ms: performance.now() - t, status: r.statusCode });
       r.destroy();
       q.destroy();
@@ -108,9 +118,9 @@ function sendLost(who, op, data, parts) {
 }
 // 날 것의 요청(길이 머리글을 마음대로) — 경계 시험
 function raw(headers, chunks) {
-  const u = new URL(BASE + "/"), mod = u.protocol === "https:" ? https : http;
+  const u = new URL(at("/")), mod = u.protocol === "https:" ? https : http, done = mark();
   return new Promise((res, rej) => {
-    const q = mod.request(u, { method: "POST", headers }, r => { let b = ""; r.setEncoding("utf8"); r.on("data", c => { b += c; }); r.on("end", () => res({ status: r.statusCode, b })); });
+    const q = mod.request(u, { method: "POST", headers }, r => { done(); let b = ""; r.setEncoding("utf8"); r.on("data", c => { b += c; }); r.on("end", () => res({ status: r.statusCode, b })); });
     q.on("error", rej);
     for (const c of chunks) q.write(c);
     q.end();
@@ -135,31 +145,76 @@ async function post(who, data) {
   made.posts.push([who, data.id]);
   return send(who, "post", data);
 }
-// 파일 올리기 — 보내기 전에 정리 목록에 적음
+// 파일 올리기 — 서버는 파일 번호를 새로 매긴다(보낸 올리기 번호는 put 칸, 관리 목록에 없음). 성공 응답의 파일 번호를 정리 목록에 적고,
+// 응답을 잃은 올리기는 끝에 이번 실행 시험 사감이 올린 파일로 찾는다
 async function putFile(who, data, bytes) {
-  made.files.push(data.id);
-  return send(who, "file_put", data, [bytes]);
+  const r = await send(who, "file_put", data, [bytes]);
+  if (r.j.ok && r.j.file && typeof r.j.file.id === "string") made.files.push(r.j.file.id);
+  return r;
 }
 
-// wrangler tail — 배포한 서버의 요청마다 계산 시간(기록에 칸이 있을 때). 출력 본문은 찍지 않고 숫자만 읽는다
-let tail = null, tailOut = "";
+// wrangler tail — 배포한 서버의 요청마다 계산 시간(기록에 칸이 있을 때). 출력 본문은 찍지 않고 숫자만 읽는다.
+// 이번 실행 기록만 센다(tailRun — 바깥 Worker는 ?run= 표식, 안쪽 Board는 같은 접속 주소·시간). 같은 PC의 다른 점검과 섞이지 않게 잠금을 둔다
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const LOCK = join(HOME, "check.lock");
+let tail = null, tailOut = "", tailErr = "", tailFrom = 0, tailDied = false, tailStopping = false, lockHeld = false;
 async function tailStart() {
   if (!CFG.wrangler) throw new Error("config.json의 wrangler(wrangler.js 절대 경로)가 필요합니다");
+  try { closeSync(openSync(LOCK, "wx")); lockHeld = true; }
+  catch (e) { throw new Error(e && e.code === "EEXIST" ? `다른 점검이 도는 중이거나 지난 점검이 잠금을 남겼습니다 — 도는 점검이 없으면 ${LOCK}을 지우고 다시` : "점검 잠금을 만들지 못했습니다"); }
+  tailFrom = Date.now();
   tail = spawn(process.execPath, [CFG.wrangler, "tail", "--format", "json", "--config", join(HERE, "wrangler.jsonc")], { windowsHide: true });
-  let all = "";
-  tail.stdout.on("data", c => { tailOut += c; all += c; });
-  tail.stderr.on("data", c => { all += c; });
-  for (let i = 0; i < 40 && !/Connected|waiting for logs/i.test(all); i++) await new Promise(r => setTimeout(r, 500));
-  if (!/Connected|waiting for logs/i.test(all)) throw new Error("wrangler tail이 20초 안에 연결되지 않았습니다");
+  tail.stdout.setEncoding("utf8");
+  tail.stderr.setEncoding("utf8");
+  tail.stdout.on("data", c => { tailOut += c; });
+  tail.stderr.on("data", c => { tailErr = (tailErr + c).slice(-20000); }); // 샘플링 알림을 보려고 끝부분만 둠(찍지 않음)
+  tail.once("exit", () => { if (!tailStopping) tailDied = true; });
+  // json 형식은 연결돼도 연결 문장을 찍지 않는다(4.173.1 실측) — 이번 실행 표식을 붙인 GET /을 2초마다 보내, 그 기록이 30초 안에 들어오면
+  // 이 tail이 설정한 배포를 보고 있는 것으로 본다(다른 계정의 같은 이름 Worker나 다른 사람의 GET으로는 통과하지 않음)
+  const end = Date.now() + 30000;
+  const seen = () => tailRun(tailEvents(tailOut).events, { base: BASE, run: RUN, from: tailFrom, to: Date.now() }).probes > 0;
+  let connected = false;
+  while (Date.now() < end) {
+    if (seen()) { connected = true; break; }
+    await fetch(at("/"), { redirect: "error", signal: AbortSignal.timeout(Math.max(1, Math.min(5000, end - Date.now()))) }).then(r => r.arrayBuffer()).catch(() => {});
+    const next = Math.min(end, Date.now() + 2000);
+    while (Date.now() < next && !seen()) await sleep(250);
+  }
+  if (!connected) throw new Error("wrangler tail이 30초 안에 이번 점검의 확인 요청 기록을 받지 못했습니다(연결 안 됨·다른 계정이나 다른 Worker를 보는 중)");
+  tailOn = true;
 }
 async function tailStop() {
   if (!tail) return;
-  await new Promise(r => setTimeout(r, 5000));
+  await sleep(5000);
+  tailStopping = true;
+  const closed = new Promise(r => tail.once("close", r));
   tail.kill();
-  const cpu = [...tailOut.matchAll(/"cpuTime"\s*:\s*([\d.]+)/g)].map(m => Number(m[1]));
-  if (!cpu.length) { note("계산 시간(wrangler tail)", true, null, "기록에 계산 시간 칸이 없음 — Cloudflare 대시보드 worklog-share 측정값에서 이 시각 무렵을 보세요"); return; }
-  const over = cpu.filter(x => x > 10).length;
-  note("전환 조건 — 계산 시간 10ms 넘음이 드묾(5% 이하)", over <= cpu.length * 0.05, null, `요청 ${cpu.length}건·가운데 ${pct(cpu, 0.5)}ms·가장 김 ${Math.max(...cpu)}ms·10ms 넘음 ${over}건`);
+  await Promise.race([closed, sleep(10000)]); // 파이프에 남은 기록까지 다 읽고 센다
+  if (lockHeld) { try { unlinkSync(LOCK); } catch { /* 지우지 못하면 다음 점검이 알려 줌 */ } lockHeld = false; }
+  const { events, bad } = tailEvents(tailOut, true);
+  const r = tailRun(events, { base: BASE, run: RUN, from: tailFrom, to: Date.now() });
+  const lost = [];
+  if (tailDied) lost.push("wrangler tail이 점검 도중 끝남");
+  if (/sampl/i.test(tailErr)) lost.push("tail이 기록을 표본만 보낸다고(샘플링) 알림");
+  if (bad) lost.push(`기록 ${bad}건을 읽지 못함`);
+  if (r.posts < responded) lost.push(`이번 점검 POST ${responded}건 중 기록 ${r.posts}건`);
+  if (!r.posts) lost.push("이번 점검 POST 기록이 없음");
+  if (!r.boardN) lost.push("안쪽(Board) 기록이 없음");
+  if (r.boardN > r.posts) lost.push(`안쪽(Board) 기록 ${r.boardN}건이 이번 POST ${r.posts}건보다 많음 — 같은 접속 주소의 다른 요청이 섞임`);
+  const stat = cpu => `${cpu.length}건·가운데 ${pct(cpu, 0.5)}ms·가장 김 ${Math.max(...cpu)}ms·10ms 넘음 ${cpu.filter(x => x > 10).length}건`;
+  // tail은 요청이 잦으면(초당 약 10건에서도) 알림 없이 기록을 버린다(12-17 실측) — 판정은 실패로 두고, 들어온 기록의 숫자는 참고로만 적는다
+  if (lost.length) {
+    const ref = [["바깥", r.worker], ["안쪽", r.board]].filter(([, c]) => c.length).map(([k, c]) => `${k} ${stat(c)}`).join(" / ");
+    note("계산 시간(wrangler tail)", false, null, "측정이 온전하지 않음 — " + lost.join("·") + (ref ? ` (참고로 들어온 기록: ${ref} — 판정은 Cloudflare 대시보드 측정값으로)` : ""));
+    return;
+  }
+  // 바깥(Worker, 요청 하나에 하나)과 안쪽(Board, Board를 부른 요청 하나에 하나)을 따로 — 한 요청을 두 표본으로 세지 않음
+  for (const [name, cpu, n] of [["바깥 요청(Worker)", r.worker, r.posts], ["안쪽(Board)", r.board, r.boardN]]) {
+    if (!cpu.length) { note(`계산 시간 — ${name}`, true, null, `기록 ${n}건에 계산 시간 칸이 없음 — Cloudflare 대시보드 worklog-share 측정값에서 이 시각 무렵을 보세요`); continue; }
+    if (cpu.length < n) { note(`계산 시간 — ${name}`, false, null, `기록 ${n}건 중 ${n - cpu.length}건에 계산 시간 칸이 없음`); continue; }
+    const over = cpu.filter(x => x > 10).length;
+    note(`전환 조건 — 계산 시간 10ms 넘음이 드묾(5% 이하) — ${name}`, over <= cpu.length * 0.05, null, `요청 ${stat(cpu)}`);
+  }
 }
 
 let r2a = null;
@@ -200,13 +255,15 @@ process.exit(fails ? 1 : 0);
 async function basic([A, B, C]) {
   // ── 앞문 ──
   {
-    const t = performance.now(), r = await fetch(BASE + "/", { redirect: "error" }), b = await r.text();
+    const t = performance.now(), r = await fetch(at("/"), { redirect: "error" }), b = await r.text();
     note("GET 안내 글", r.status === 200 && b.includes("업무 공유 서버"), performance.now() - t);
-    const o = await fetch(BASE + "/", { method: "OPTIONS", headers: { origin: ORIGIN, "access-control-request-method": "POST" }, redirect: "error" });
+    const o = await fetch(at("/"), { method: "OPTIONS", headers: { origin: ORIGIN, "access-control-request-method": "POST" }, redirect: "error" });
     note("OPTIONS 운영 출처", o.status === 204 && o.headers.get("access-control-allow-origin") === ORIGIN, null);
-    const x = await fetch(BASE + "/", { method: "POST", headers: { origin: "https://evil.example" }, body: "{}", redirect: "error" });
+    const dx = mark(), x = await fetch(at("/"), { method: "POST", headers: { origin: "https://evil.example" }, body: "{}", redirect: "error" });
+    dx();
     note("다른 출처 403", x.status === 403, null);
-    const n = await fetch(BASE + "/nope", { method: "POST", body: "{}", redirect: "error" });
+    const dn = mark(), n = await fetch(at("/nope"), { method: "POST", body: "{}", redirect: "error" });
+    dn();
     note("다른 경로 404", n.status === 404, null);
   }
   // ── 바이트 경계 ──
@@ -218,7 +275,8 @@ async function basic([A, B, C]) {
     // 길이만 적고 본문을 안 보내면 wrangler dev의 본문 비우기가 기다리다 멈춤(개발 실행기만) — 실제처럼 그만큼 보냄
     const big = await raw({ "content-type": "text/plain", "content-length": String(HO.PUT_MAX + 1) }, [Buffer.alloc(HO.PUT_MAX + 1, 97)]).catch(e => ({ status: 0, b: String(e.code || e) }));
     note("길이 한도 초과 → bad(본문 안 읽음)", big.status === 200 && /"error":"bad"/.test(big.b), null, big.status ? "" : big.b);
-    const r = await fetch(BASE + "/", { method: "POST", headers: { "content-type": "text/plain" }, body: "a".repeat(HO.REQ_MAX + 10), redirect: "error" });
+    const dr = mark(), r = await fetch(at("/"), { method: "POST", headers: { "content-type": "text/plain" }, body: "a".repeat(HO.REQ_MAX + 10), redirect: "error" });
+    dr();
     note("머리 줄 한도 초과(줄바꿈 없음) → bad", /"error":"bad"/.test(await r.text()), null);
   }
   // ── 요청 12종 ──
@@ -393,17 +451,23 @@ async function tidy() {
     }
     note("정리 — 다시 조회해 남은 시험 글 없음", left === 0 && lost === 0, null, `남음 ${left}건·조회 실패 ${lost}명`);
   }
-  if (made.files.length) {
-    let done = 0;
+  // 시험 파일 — 성공 응답으로 받은 번호와 이번 실행 시험 사감이 올린 파일 중 공개(pub)된 것을 지우고, 다시 조회해 남은 공개 파일이 없는지 본다.
+  // 끝나지 않은 예약(hold)은 서버 정리가 하루 뒤 지움(12-17 배포 점검에서 옛 정리가 올리기 번호로 찾다 못 찾아 "지움"으로 셈 — 2개 남음)
+  const testSid = new Set(made.staff.map(x => x.id)), madeFile = new Set(made.files);
+  if (testSid.size || madeFile.size) {
+    const ours = l => l.files.filter(f => f.st === "pub" && (madeFile.has(f.id) || testSid.has(f.sid)));
     const list = await admin({ cmd: "files" }).catch(() => null);
-    for (const id of made.files) {
-      const f = list && list.ok ? list.files.find(x => x.id === id) : null;
-      // 장부에 없음(거절된 올리기)·이미 지움은 할 일 없음, 끝나지 않은 예약은 서버 정리가 하루 뒤 지움
-      if (list && list.ok && (!f || f.st === "del" || f.st === "hold")) { done++; continue; }
-      const r = f ? await admin({ cmd: "file_del", id, etag: f.etag }).catch(() => null) : null;
-      if (r && r.ok) done++;
+    if (!list || !list.ok) note("정리 — 시험 파일 지우기", false, null, "관리 입구 파일 목록 조회 실패");
+    else {
+      const pub = ours(list);
+      // 성공 응답의 번호가 관리 목록에 없으면 번호를 잘못 적은 것(옛 결함) — 지운 것으로 세지 않음
+      const unknown = [...madeFile].filter(id => !list.files.some(f => f.id === id)).length;
+      let done = 0;
+      for (const f of pub) { const r = await admin({ cmd: "file_del", id: f.id, etag: f.etag }).catch(() => null); if (r && r.ok) done++; }
+      const again = await admin({ cmd: "files" }).catch(() => null);
+      const left = again && again.ok ? ours(again).length : -1;
+      note("정리 — 시험 파일 지우기", done === pub.length && left === 0 && unknown === 0, null, `지움 ${done}/${pub.length}·남은 공개 ${left < 0 ? "조회 실패" : left + "개"}·목록에 없는 번호 ${unknown}개`);
     }
-    note("정리 — 시험 파일 지우기", done === made.files.length, null, `${done}/${made.files.length}`);
   }
   if (made.staff.length) {
     let done = 0;
